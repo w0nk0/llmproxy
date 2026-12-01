@@ -1,0 +1,34 @@
+# Run llmproxy as a user service
+
+Run these commands on the machine hosting llmproxy. The proxy listens on port 8181 and forwards to the model server on port 8080.
+
+Enable lingering once so the user service can keep running after you disconnect from SSH:
+
+```bash
+loginctl enable-linger "$(id -un)"
+```
+
+Start the proxy:
+
+```bash
+systemd-run --user --unit=llmproxy-relaunch \
+  --working-directory="$HOME/projects/LLMproxy" \
+  --property="StandardOutput=append:$HOME/projects/LLMproxy/llmproxy.out" \
+  --property="StandardError=append:$HOME/projects/LLMproxy/llmproxy.out" \
+  /usr/bin/python3 -u llmproxy.py http://127.0.0.1:8080 8181
+```
+
+The command fails if the service is already running. Check it with:
+
+```bash
+systemctl --user status llmproxy-relaunch
+curl -fsS http://127.0.0.1:8181/v1/models
+```
+
+Stop it with:
+
+```bash
+~/projects/LLMproxy/stop-proxy.sh
+```
+
+This is a transient service: it survives SSH logout but does not automatically start after a reboot. Run the start command again after a reboot. The model server must separately be running on port 8080.

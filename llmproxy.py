@@ -189,7 +189,7 @@ def curve(ev, scale=1.0, win=MIN_WINDOW, maxpts=200):
             recent.append(v); total += v
             if len(recent) > MA_PERIOD:
                 total -= recent.popleft()
-            pts.append((round(c), round(v, 1), round(total / len(recent), 1)))   # (token, rate, moving average)
+            pts.append((round(c), round(v, 1), round(total / len(recent), 1), round(t, 3)))   # (token, rate, moving average, elapsed seconds)
     if len(pts) > maxpts:
         step = -(-len(pts) // maxpts)
         pts = pts[::step] + ([pts[-1]] if (len(pts) - 1) % step else [])
@@ -218,6 +218,8 @@ def snapshot(window=MIN_WINDOW):
             scale = (e["tokens"] / e["ev"][-1][1]) if (not is_live and e.get("scaled") and e["ev"][-1][1]) else 1.0
             decode.append({"id": e.get("id"), "live": is_live, "start": round(e.get("start", 0), 1),
                            "model": e["model"], "tokens": e["tokens"],
+                           "first": e.get("first") or e.get("start", 0),
+                           "text": (e.get("out") or "")[:120],
                            "points": curve(e["ev"], scale, window)})
     roll = [p[1] for d in decode for p in d["points"]]
     return {
@@ -226,6 +228,7 @@ def snapshot(window=MIN_WINDOW):
         "avg_tok_s": round(tok / sec, 1) if sec else 0.0,
         "window": window,
         "uptime_s": round(now - TOTAL["since"]),
+        "started_at": TOTAL["since"],
         "total_requests": TOTAL["requests"],
         "total_tokens": TOTAL["tokens"],
         "peak_request_tok_s": TOTAL["peak"],
@@ -303,6 +306,7 @@ footer{color:var(--dim);font-size:11.5px;margin-top:10px}
  <span class="spacer"></span>
  <span class="sub">decode window</span>
  <span class="seg" id="win"><button data-w="10">10 tok</button><button data-w="25">25 tok</button><button data-w="50">50 tok</button></span>
+ <span class="seg"><button id="clear" title="Clear the graphs in this tab">Tabula rasa</button></span>
 </header>
 
 <section class="hero">
@@ -340,7 +344,19 @@ const $=id=>document.getElementById(id);
 const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const MA=20;
 let win=10;try{win=Math.max(10,+localStorage.getItem("llmproxy.win")||10)}catch(e){}
-let S=null;
+let S=null,clearAt=null;
+try{clearAt=JSON.parse(sessionStorage.getItem("llmproxy.clear"))}catch(e){}
+$("clear").onclick=()=>{if(!S)return;
+  clearAt={id:Math.max(-1,...[...S.last,...S.live,...S.pending,...S.decode,...S.prefill].map(e=>e.id)),
+           started_at:S.started_at};
+  try{sessionStorage.setItem("llmproxy.clear",JSON.stringify(clearAt))}catch(e){}
+  $("dt").style.display="none";$("pt").style.display="none";render(S);
+};
+function displayed(s){
+  if(!clearAt)return s;
+  if(s.started_at!==clearAt.started_at){clearAt=null;try{sessionStorage.removeItem("llmproxy.clear")}catch(e){};return s}
+  return {...s,decode:s.decode.filter(e=>e.id>clearAt.id),prefill:s.prefill.filter(e=>e.id>clearAt.id)};
+}
 const fmt=(n,d=1)=>n==null?"-":(+n).toLocaleString(undefined,{maximumFractionDigits:d});
 const hms=t=>new Date(t*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit"});
 const dur=s=>s<90?s+" s":s<5400?Math.round(s/60)+" min":(s/3600).toFixed(1)+" h";
@@ -431,6 +447,20 @@ function decodeModel(s){
         c.beginPath();d.points.forEach((p,k)=>k?c.lineTo(X(bx(i,d,p)),Y(p[2])):c.moveTo(X(bx(i,d,p)),Y(p[2])));c.stroke();
         if(d.live){const p=d.points[d.points.length-1];c.fillStyle=col(d);c.beginPath();c.arc(X(bx(i,d,p)),Y(p[2]),3.5,0,7);c.fill()}});
       c.globalAlpha=1;
+      // annotate local maxima/minima of the moving average with the value and the request text
+      c.textAlign="center";c.textBaseline="middle";
+      const labels=[];
+      series.forEach(({d,i})=>{const pts=d.points;
+        for(let k=1;k<pts.length-1;k++){const v=pts[k][2],a=pts[k-1][2],b=pts[k+1][2];
+          const kind=v>a&&v>b?"max":(v<a&&v<b?"min":null);if(kind)labels.push({d,i,p:pts[k],kind,time:d.first+pts[k][3]})}});
+      labels.sort((a,b)=>a.time-b.time);let last=-Infinity;
+      for(const{d,i,p,kind,time}of labels){if(time-last<20)continue;last=time;
+        const px=X(bx(i,d,p)),py=Y(p[2]),up=kind==="max",ly=up?py-16:py+16;
+        c.globalAlpha=1;c.fillStyle=css("--text");c.font="600 10px ui-monospace,Menlo,monospace";
+        c.fillText(fmt(p[2])+" tok/s",px,ly);
+        if(d.text){c.fillStyle=css("--dim");c.font="9px system-ui,sans-serif";
+          c.fillText(d.text.length>44?d.text.slice(0,43)+"…":d.text,px,ly+(up?-11:11))}}
+      c.globalAlpha=1;
       if(g.hover){c.strokeStyle=css("--dim");c.setLineDash([3,3]);c.beginPath();c.moveTo(g.hover.px,g.T);c.lineTo(g.hover.px,g.T+g.ph);c.stroke();c.setLineDash([])}},
     hit(mx,my,w,h){const{L,R,T,B}=pad({ymax2}),pw=w-L-R,ph=h-T-B;
       if(my<T||my>T+ph)return null;
@@ -480,7 +510,7 @@ function render(s){
   $("cards").innerHTML=card("peak, rolling "+s.window+" tok",fmt(s.peak_rolling_tok_s),css("--accent"))+
     card("last prefill tok/s",fmt(pf,0),css("--prefill"))+card("median time to first token",ttft==null?"-":fmt(ttft,0)+" ms")+
     card("requests since start",fmt(s.total_requests,0))+card("tokens since start",fmt(s.total_tokens,0))+card("uptime",dur(s.uptime_s));
-  dchart.draw(decodeModel(s),null);pchart.draw(prefillModel(s),null);
+  const graphs=displayed(s);dchart.draw(decodeModel(graphs),null);pchart.draw(prefillModel(graphs),null);
   $("dl").innerHTML="<span><i style='background:var(--accent)'></i>finished request</span><span><i style='background:var(--live)'></i>live</span><span><i style='height:2px;background:var(--dim)'></i>"+MA+"-sample moving average (bright)</span><span><i style='height:1px;background:var(--dim);opacity:.5'></i>raw rate (dim, cut off at the top)</span><span><i style='background:var(--prefill);height:8px;opacity:.55'></i>prefill tok/s (right scale)</span>";
   const rows=[];
   for(const e of s.live)rows.push("<tr class='l'><td>"+esc(hms(e.start))+"</td><td class='m'>"+esc(e.model)+"</td><td>"+fmt(e.prompt_tokens,0)+"</td><td>"+fmt(e.cached,0)+"</td><td>-</td><td>"+fmt(e.ttft_ms,0)+" ms</td><td>"+fmt(e.tokens,0)+"</td><td>"+(lp!=null?fmt(lp):fmt(e.tok_s))+" (live)</td></tr>");
@@ -757,11 +787,11 @@ def selftest():
     # decode curve: 40 tokens at a steady 20 tok/s -> every point 20, windows of >= 10 tokens
     steady = [(i / 20, i) for i in range(41)]
     pts = curve(steady, 1.0, 10)
-    assert pts and pts[0][0] == 10 and all(abs(v - 20) < 0.2 and abs(m - 20) < 0.2 for _, v, m in pts), pts[:3]
+    assert pts and pts[0][0] == 10 and all(abs(v - 20) < 0.2 and abs(m - 20) < 0.2 for _, v, m, _t in pts), pts[:3]
     assert curve(steady[:9], 1.0, 10) == []                       # under 10 tokens: no point yet
     assert curve(steady, 1.0, 1)[0][0] == 10                      # the window never drops below 10
     burst = [(0.0, 0)] + [(0.5, k) for k in range(1, 7)] + [(1.0, k) for k in range(7, 13)]
-    assert all(v >= 10 for _, v, _m in curve(burst, 1.0, 10)), curve(burst, 1.0, 10)   # a burst spreads over its window
+    assert all(v >= 10 for _, v, _m, _t in curve(burst, 1.0, 10)), curve(burst, 1.0, 10)   # a burst spreads over its window
     assert len(curve([(i / 50, i) for i in range(2001)], 1.0, 10)) <= 201
     ramp = [(i * i / 200, i) for i in range(1, 80)]                 # a slowing request: the average lags above the raw rate
     rp = curve(ramp, 1.0, 10)
@@ -788,11 +818,11 @@ def selftest():
     if node:
         harness = """\
 globalThis.devicePixelRatio=1;globalThis.location={host:"x"};globalThis.setInterval=()=>{};
-globalThis.localStorage={getItem:()=>null,setItem(){}};globalThis.addEventListener=()=>{};
+globalThis.localStorage={getItem:()=>null,setItem(){}};globalThis.sessionStorage={getItem:()=>null,setItem(){},removeItem(){}};globalThis.addEventListener=()=>{};
 globalThis.fetch=()=>{const o={then:()=>o,catch:()=>o,finally:()=>o};return o};
 globalThis.getComputedStyle=()=>({getPropertyValue:()=>"#fff"});
-globalThis.calls=[];
-const stubctx=()=>new Proxy({},{get:(t,k)=>(...a)=>{calls.push(k);return 0},set:()=>true});
+globalThis.calls=[];globalThis.texts=[];
+const stubctx=()=>new Proxy({},{get:(t,k)=>(...a)=>{calls.push(k);if(k==="fillText")texts.push(a[0]);return 0},set:()=>true});
 const stubel=()=>({style:{},dataset:{},classList:{toggle(){},add(){}},textContent:"",innerHTML:"",
                    getContext:stubctx,getBoundingClientRect:()=>({width:420,height:230}),offsetWidth:100,offsetHeight:20});
 const stubels={};globalThis.document={documentElement:{},getElementById:id=>stubels[id]||(stubels[id]=stubel()),
@@ -808,11 +838,24 @@ const stubels={};globalThis.document={documentElement:{},getElementById:id=>stub
                 "prefill": [{"id": 1, "start": 1700000000, "prompt_tokens": 9000, "cached": 0, "new_tokens": 9000,
                              "ttft_ms": 900, "prefill_tok_s": 10000, "prompt_est": False, "model": "m"}]}
         check = """\
+const sample=DEMO;
+render(sample);$("clear").onclick();
+let filtered=displayed(sample);
+if(filtered.decode.length||filtered.prefill.length||filtered.last!==sample.last||filtered.live!==sample.live||filtered.total_requests!==sample.total_requests)throw new Error("clear must only hide graphs");
+const newer={...sample,decode:[{id:3,points:[]}],prefill:[{id:3}]};
+filtered=displayed(newer);
+if(filtered.decode.length!==1||filtered.prefill.length!==1)throw new Error("new graph data must appear after clear");
+displayed({...sample,started_at:123});
+if(clearAt!==null)throw new Error("restart must reset clear cutoff");
 const m=decodeModel(DEMO);
 if(m.ymax!==34)throw new Error("left scale must follow the moving average, not the raw spikes: "+m.ymax);
 if(m.ymax2!==10000)throw new Error("prefill must keep its own right scale: "+m.ymax2);
 dchart.draw(m,null);
 if(!calls.includes("fillRect"))throw new Error("no prefill bar drawn");
+const noisy=JSON.parse(JSON.stringify(DEMO));
+noisy.decode=[{id:3,live:false,start:1,first:1,tokens:103,text:"snippet",points:Array.from({length:103},(_,i)=>[i,1,i%2,i])}];
+texts.length=0;dchart.draw(decodeModel(noisy),null);
+if(texts.filter(t=>t==="snippet").length!==6||texts.filter(t=>String(t).endsWith(" tok/s")).length!==6)throw new Error("expected annotations every 20 seconds");
 const hm=decodeModel(DEMO),bar=hm.hit(60,107,420,230),line=hm.hit(128,79,420,230);
 if(!bar||!bar.html.includes("right scale"))throw new Error("prefill bar hover: "+JSON.stringify(bar));
 if(!line||!line.html.includes("left scale"))throw new Error("decode line hover: "+JSON.stringify(line));
