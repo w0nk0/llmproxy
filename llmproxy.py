@@ -14,7 +14,7 @@ answers it itself with the current tok/s stats as an assistant reply; nothing re
 Each completion is appended to logdir/llmproxy-<start time>-<llm port>.jsonl (default: current dir) as
 one JSON line: prompt in, response out, token stats.
 """
-import os, sys, json, time, socket, urllib.request, urllib.error, urllib.parse, itertools, collections
+import os, sys, json, re, time, socket, urllib.request, urllib.error, urllib.parse, itertools, collections
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # logs hold full prompts: keep them in one private place, not in whatever directory the proxy was started from
@@ -43,8 +43,20 @@ def save_cached(upstream, port, logdir):
         print(f"proxy: cannot cache start parameters in {CACHE}: {e}")
 
 
+def take_css(args):
+    """--css NAME (a file in the proxy directory or its themes dir): returns (theme, the rest)."""
+    for i, a in enumerate(args):
+        if a in ("--css", "--theme") and i + 1 < len(args):
+            return args[i + 1].removesuffix(".css"), args[:i] + args[i + 2:]
+        if a.startswith(("--css=", "--theme=")):
+            v = a.split("=", 1)[1]
+            return v.removesuffix(".css"), args[:i] + args[i + 1:]
+    return None, args
+
+
 ARGS = sys.argv[1:]
 SELFTEST = ARGS[:1] == ["--selftest"]
+CSS, ARGS = take_css(ARGS)                   # --css dashboard-dark: a css file the dashboard also loads
 FROM_CACHE = not ARGS and load_cached()      # started without parameters: reuse the last ones
 # missing trailing arguments fall back to the defaults
 UPSTREAM, PORT, LOGDIR = (FROM_CACHE or ARGS + DEFAULTS[len(ARGS):])[:3]
@@ -58,6 +70,45 @@ P = urllib.parse.urlparse(UPSTREAM)
 LOGFILE = (LOGDIR.rstrip("/") + f"/llmproxy-{time.strftime('%Y%m%d-%H%M%S')}-"
            f"{P.port or (443 if P.scheme == 'https' else 80)}.jsonl")
 DROP = {"content-length", "transfer-encoding", "connection", "keep-alive", "host"}
+
+# The dashboard also loads <proxy dir>/dashboard.css (and themes/<name>.css): user styles on top of the
+# built-in ones, so a design can be tried out by editing that file and reloading the page.
+HERE = os.path.dirname(os.path.abspath(__file__))
+THEMES = os.path.join(HERE, "themes")
+THEME_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")   # a theme, not a path: no "/", no ".."
+
+
+def theme_names():
+    """Theme names of every css file the dashboard may load, the active default first."""
+    found = set()
+    for d in (THEMES, HERE):
+        try:
+            found |= {f[:-4] for f in os.listdir(d) if f.endswith(".css") and THEME_NAME.match(f[:-4])}
+        except OSError:
+            pass
+    return sorted(found, key=lambda n: (n != (CSS or "default"), n))
+
+
+def theme_css(name):
+    """One theme as css text, re-read whenever the file changes; "" if there is none."""
+    name = name if THEME_NAME.match(name or "") else (CSS or "default")
+    for d in (THEMES, HERE):
+        path = os.path.join(d, name + ".css")
+        try:
+            stamp = os.stat(path)[:8]                      # mtime, size: enough to notice an edit
+        except OSError:
+            continue
+        if theme_css.cache.get("name") != name or theme_css.cache.get("stamp") != stamp:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    theme_css.cache = {"name": name, "stamp": stamp, "css": f.read()}
+            except OSError as e:
+                return f"/* {path}: {e} */"
+        return theme_css.cache["css"]
+    return ""
+
+
+theme_css.cache = {}
 
 LOG = collections.deque(maxlen=50)  # finished requests
 TOTAL = {"requests": 0, "tokens": 0, "secs": 0.0, "peak": 0.0, "since": time.time()}  # since start
@@ -260,73 +311,107 @@ def snapshot(window=MIN_WINDOW):
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>llmproxy</title>
+<link id="css" rel="stylesheet" href="/dashboard.css?theme=__CSS__">
 <style>
-:root{--bg:#0e1116;--panel:#161b22;--line:#262d38;--text:#e6edf3;--dim:#8b96a5;--accent:#3fb950;--live:#f2b84b;
---prefill:#58a6ff;--snippet:#ff87c8;--bad:#f85149;--grid:#222a35}
-@media (prefers-color-scheme:light){:root{--bg:#f4f6f8;--panel:#fff;--line:#d8dee6;--text:#1b2430;--dim:#5d6a7a;
---accent:#1a7f37;--live:#b7791f;--prefill:#0969da;--snippet:#a00058;--bad:#cf222e;--grid:#e6ebf0}}
+:root{
+--bg:#0a0d13;--panel:#121822;--raise:#171e29;--line:#242e3b;--row:#1a2230;--grid:#1c2431;
+--text:#e9eef6;--dim:#8b96a6;--faint:#5c6879;
+--accent:#4ea36b;--live:#dfb351;--prefill:#5b9dd9;--bad:#e0655c;--snippet:#f28fc0;
+--on-accent:#07140c;--radius:10px;--shadow:0 10px 30px #0000007a;
+--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+@media (prefers-color-scheme:light){:root{
+--bg:#f4f6f9;--panel:#ffffff;--raise:#fafbfc;--line:#d9dfe7;--row:#eef1f5;--grid:#e6ebf1;
+--text:#141b25;--dim:#5b6877;--faint:#8b95a3;
+--accent:#1c7a43;--live:#8a6212;--prefill:#1c64d1;--bad:#b02e28;--snippet:#8f0f57;
+--on-accent:#ffffff;--shadow:0 6px 20px #0000001f}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1180px;margin:0 auto;padding:20px 16px 40px}
-header{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:16px}
-h1{font-size:18px;margin:0;font-weight:650;letter-spacing:.2px}
-.sub{color:var(--dim);font-size:12px}
-.chip{display:inline-flex;align-items:center;gap:7px;padding:3px 11px;border-radius:999px;border:1px solid var(--line);
-background:var(--panel);font-size:12px}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--dim)}
+body{margin:0;background:var(--bg);color:var(--text);font:13.5px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;
+-webkit-font-smoothing:antialiased}
+main{max-width:1240px;margin:0 auto;padding:0 16px 34px}
+num,.big,.card b,.card b span{font-family:var(--mono);font-variant-numeric:tabular-nums}
+
+header{position:sticky;top:0;z-index:6;display:flex;align-items:center;gap:9px;flex-wrap:wrap;
+padding:9px 0 8px;margin-bottom:14px;border-bottom:1px solid var(--line);
+background:color-mix(in srgb,var(--bg) 85%,transparent);backdrop-filter:blur(9px)}
+h1{font-size:14px;margin:0;font-weight:650;letter-spacing:-.015em}
+.route{font:11.5px/1.4 var(--mono);color:var(--faint);white-space:nowrap}
+.route b{color:var(--dim);font-weight:600}
+.chip{display:inline-flex;align-items:center;gap:7px;padding:3px 10px;border-radius:999px;
+border:1px solid var(--line);background:var(--panel);font-size:11.5px;color:var(--dim)}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--faint)}
 .chip.gen .dot{background:var(--live);animation:p 1s infinite}.chip.pre .dot{background:var(--prefill);animation:p .7s infinite}
-.chip.err .dot{background:var(--bad)}
+.chip.err{border-color:var(--bad);color:var(--bad)}.chip.err .dot{background:var(--bad)}
 @keyframes p{50%{opacity:.25}}
 .spacer{flex:1}
-.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
-.seg button{background:var(--panel);color:var(--dim);border:0;padding:4px 11px;font:inherit;font-size:12px;cursor:pointer}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:7px;overflow:hidden;background:var(--panel)}
+.seg button{background:transparent;color:var(--dim);border:0;padding:4px 10px;font:inherit;font-size:11.5px;cursor:pointer;
+transition:background .15s,color .15s}
 .seg button+button{border-left:1px solid var(--line)}
-.seg button.on{background:var(--accent);color:#fff}
-.hero{display:grid;grid-template-columns:minmax(220px,1.1fr) 3fr;gap:12px;margin-bottom:12px}
-@media (max-width:760px){.hero{grid-template-columns:1fr}}
-.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
-.big{font:600 56px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+.seg button:hover{background:var(--raise);color:var(--text)}
+.seg button.on{background:var(--accent);color:var(--on-accent);font-weight:600}
+.seg select{background:transparent;color:var(--dim);border:0;padding:4px 6px;font:inherit;font-size:11.5px;cursor:pointer}
+.sub{color:var(--faint);font-size:11px;text-transform:uppercase;letter-spacing:.07em}
+
+.hero{display:grid;grid-template-columns:minmax(210px,.95fr) 2.05fr;gap:10px;margin-bottom:10px}
+@media (max-width:820px){.hero{grid-template-columns:1fr}}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px}
+.big{font-size:52px;font-weight:600;line-height:1;letter-spacing:-.03em}
 .big.live{color:var(--live)}
-.bigl{color:var(--dim);font-size:12px;margin-top:6px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
-.card{border-left:3px solid var(--line);padding:2px 0 2px 10px}
-.card b{display:block;font:600 20px/1.2 ui-monospace,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
-.card span{color:var(--dim);font-size:11.5px}
-.grid2{display:grid;grid-template-columns:minmax(0,var(--left,1fr)) 12px minmax(0,var(--right,1fr));margin-bottom:12px}
+.bigl{color:var(--faint);font-size:11px;margin-top:7px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px 12px}
+.card{border-left:2px solid var(--line);padding:1px 0 1px 10px}
+.card b{display:block;font-size:19px;font-weight:600;line-height:1.2;letter-spacing:-.015em}
+.card span{display:block;color:var(--faint);font-size:10px;text-transform:uppercase;letter-spacing:.07em;margin-top:2px}
+
+.grid2{display:grid;grid-template-columns:minmax(0,var(--left,1fr)) 10px minmax(0,var(--right,1fr));margin-bottom:10px}
 .splitter{cursor:col-resize;touch-action:none;position:relative}
-.splitter:after{content:"";position:absolute;inset:30% 5px;background:var(--line);border-radius:3px}
+.splitter:after{content:"";position:absolute;inset:34% 4px;background:var(--line);border-radius:3px;transition:background .15s}
 .splitter:hover:after,.splitter:focus-visible:after{background:var(--accent)}
-@media (max-width:900px){.grid2{grid-template-columns:1fr;gap:12px}.splitter{display:none}}
-.panel h2{margin:0 0 2px;font-size:13px;font-weight:650}
-.panel .hint{color:var(--dim);font-size:11.5px;margin-bottom:8px}
-.ticker{position:relative;overflow:hidden;height:40px;margin-top:12px;border:3px solid #303236;border-radius:4px;
-background:repeating-linear-gradient(90deg,#181a1d 0,#181a1d 12px,#08090a 12px,#08090a 14px);
-box-shadow:inset 0 1px 5px #000;color:#f5dc8c;font:600 14px/1.3 ui-monospace,Menlo,Consolas,monospace;letter-spacing:1px;white-space:nowrap}
-.ticker span{position:absolute;left:16px;right:16px;top:50%;transform:translateY(-50%);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (max-width:900px){.grid2{grid-template-columns:1fr;gap:10px}.splitter{display:none}}
+.panel h2{margin:0;font-size:12.5px;font-weight:600;letter-spacing:-.01em}
+details.why{margin:5px 0 7px}
+details.why>summary{display:inline-flex;align-items:center;gap:5px;cursor:pointer;list-style:none;
+color:var(--faint);font-size:10.5px;text-transform:uppercase;letter-spacing:.07em;padding:1px 0;transition:color .15s}
+details.why>summary::-webkit-details-marker{display:none}
+details.why>summary:before{content:"";border:3.5px solid transparent;border-left-color:currentColor;transition:transform .15s}
+details.why[open]>summary:before{transform:rotate(90deg)}
+details.why>summary:hover{color:var(--text)}
+.panel .hint{color:var(--dim);font-size:11.5px;line-height:1.5;max-width:62ch}
+.ticker{position:relative;overflow:hidden;height:38px;margin-top:10px;border:1px solid var(--line);border-radius:7px;
+background:linear-gradient(var(--raise),var(--panel));box-shadow:inset 0 1px 3px #00000040;color:var(--snippet);
+font:600 13px/1.3 var(--mono);letter-spacing:.01em;white-space:nowrap}
+.ticker:before{content:"latest text";position:absolute;left:9px;top:5px;z-index:1;color:var(--faint);
+font:10px/1 system-ui,sans-serif;text-transform:uppercase;letter-spacing:.07em}
+.ticker span{position:absolute;left:9px;right:9px;bottom:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chartwrap{position:relative;height:230px}
 canvas{width:100%;height:100%;display:block}
-.tip{position:absolute;pointer-events:none;background:var(--bg);border:1px solid var(--line);border-radius:8px;
-padding:5px 9px;font-size:12px;white-space:nowrap;display:none;z-index:2;box-shadow:0 4px 14px #0006}
-.empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--dim);font-size:12.5px}
-.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11.5px;color:var(--dim);margin-top:6px}
-.legend i{display:inline-block;width:10px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
+.tip{position:absolute;pointer-events:none;background:var(--panel);border:1px solid var(--line);border-radius:8px;
+padding:6px 9px;font-size:11.5px;line-height:1.5;white-space:nowrap;display:none;z-index:2;box-shadow:var(--shadow)}
+.empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--faint);font-size:12px}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11px;color:var(--faint);margin-top:7px}
+.legend i{display:inline-block;width:9px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
 table{width:100%;border-collapse:collapse;font-size:12.5px}
-th{color:var(--dim);font-weight:500;text-align:right;padding:5px 8px;border-bottom:1px solid var(--line)}
-td{padding:5px 8px;text-align:right;font-variant-numeric:tabular-nums;border-bottom:1px solid var(--grid)}
+th{color:var(--faint);font-weight:600;font-size:10px;text-transform:uppercase;letter-spacing:.07em;
+text-align:right;padding:5px 8px;border-bottom:1px solid var(--line)}
+td{padding:5px 8px;text-align:right;font-variant-numeric:tabular-nums;border-bottom:1px solid var(--row)}
 th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
+tbody tr:hover td{background:var(--raise)}
 td.m{max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-tr.l td{color:var(--live)}
+tr.l td{color:var(--live);background:color-mix(in srgb,var(--live) 7%,transparent)}
 .tw{overflow-x:auto}
-footer{color:var(--dim);font-size:11.5px;margin-top:10px}
+footer{color:var(--faint);font-size:11px;margin-top:14px;display:flex;gap:14px;flex-wrap:wrap;align-items:baseline}
+footer a{color:var(--dim)}
 </style></head><body><main>
 <header>
- <h1>llmproxy</h1><span class="sub" id="target"></span>
+ <h1>llmproxy</h1><span class="route">:__PORT__ &rarr; <b>__UPSTREAM__</b></span>
  <span class="chip" id="status"><span class="dot"></span><span id="stext">connecting</span></span>
  <span class="spacer"></span>
  <span class="sub">decode window</span>
  <span class="seg" id="win"><button data-w="10">10 tok</button><button data-w="25">25 tok</button><button data-w="50">50 tok</button></span>
  <span class="seg"><button id="clear" title="Clear the graphs in this tab">Tabula rasa</button></span>
+ __THEME__
 </header>
 
 <section class="hero">
@@ -337,7 +422,8 @@ footer{color:var(--dim);font-size:11.5px;margin-top:10px}
 <section class="grid2" id="charts">
  <div class="panel">
   <h2>Inference (decode) speed</h2>
-  <div class="hint" id="dhint">tok/s over a sliding window of at least 10 tokens, against the output token position. Newest request is brightest.</div>
+  <details class="why"><summary>About this chart</summary>
+   <p class="hint" id="dhint">tok/s over a sliding window of at least 10 tokens, against the output token position. Newest request is brightest.</p></details>
   <div class="chartwrap"><canvas id="dc"></canvas><div class="empty" id="de">no request measured yet</div><div class="tip" id="dt"></div></div>
   <div class="legend" id="dl"></div>
   <div class="ticker" id="ticker" aria-label="Recent generated text"></div>
@@ -345,7 +431,8 @@ footer{color:var(--dim);font-size:11.5px;margin-top:10px}
  <div id="splitter" class="splitter" role="separator" tabindex="0" aria-label="Resize charts" aria-orientation="vertical" aria-valuemin="20" aria-valuemax="80" aria-valuenow="50" title="Drag or use arrow keys to resize charts"></div>
  <div class="panel">
   <h2>Prefill speed</h2>
-  <div class="hint">uncached prompt tokens / time to first token, one bar per request. Requests with fewer than 128 uncached tokens (cache hits) are left out: their time to first token is overhead, not reading speed. Hover shows the effective rate over all prompt tokens.</div>
+  <details class="why"><summary>About this chart</summary>
+   <p class="hint">uncached prompt tokens / time to first token, one bar per request. Requests with fewer than 128 uncached tokens (cache hits) are left out: their time to first token is overhead, not reading speed. Hover shows the effective rate over all prompt tokens.</p></details>
   <div class="chartwrap"><canvas id="pc"></canvas><div class="empty" id="pe">no prefill measured yet</div><div class="tip" id="pt"></div></div>
   <div class="legend"><span><i style="background:var(--prefill)"></i>measured prompt size</span>
    <span><i style="background:var(--prefill);opacity:.4"></i>prompt size estimated (server sent no usage)</span></div>
@@ -357,8 +444,8 @@ footer{color:var(--dim);font-size:11.5px;margin-top:10px}
  <div class="tw"><table><thead><tr><th>time</th><th>model</th><th>prompt</th><th>cached</th><th>prefill tok/s</th>
  <th>ttft</th><th>out tok</th><th>decode tok/s</th></tr></thead><tbody id="rows"></tbody></table></div>
 </section>
-<footer><span id="ver"></span> Token counts come from the server's usage when it sends it. Speed is measured at the proxy.
-Non-streaming requests have no prefill/decode split. <a style="color:var(--dim)" href="/stats">/stats</a> has the raw numbers.</footer>
+<footer><span id="ver"></span><span>Token counts come from the server's usage when it sends it, speed is measured at the proxy. Non-streaming requests have no prefill/decode split.</span>
+ <a href="/stats">/stats</a></footer>
 </main>
 <script>
 "use strict";
@@ -389,7 +476,7 @@ for(const b of document.querySelectorAll("#win button")){
   b.onclick=()=>{win=+b.dataset.w;try{localStorage.setItem("llmproxy.win",win)}catch(e){};mark();poll()};
 }
 function mark(){for(const b of document.querySelectorAll("#win button"))b.classList.toggle("on",+b.dataset.w===win);
-  $("dhint").textContent="one band per request, oldest left, newest right. Decode: tok/s over a sliding window of at least "+win+" tokens against the output token position, with a "+MA+"-sample moving average in front (left scale, logarithmic above "+LOG_ABOVE+" tok/s). Blue bar: prefill tok/s (right scale)."}
+  $("dhint").textContent="one band per request, oldest on the left. Decode: tok/s over a sliding window of at least "+win+" tokens, against the output token position, with a "+MA+"-sample moving average in front (left scale, logarithmic above "+LOG_ABOVE+" tok/s). The blue bar is prefill tok/s on the right scale."}
 
 function nice(max){if(max<=0)return 10;const p=10**Math.floor(Math.log10(max)),f=max/p;
   return (f<=1?1:f<=2?2:f<=2.5?2.5:f<=5?5:10)*p}
@@ -565,7 +652,7 @@ function render(s){
     card("last prefill tok/s",fmt(pf,0),css("--prefill"))+card("median time to first token",ttft==null?"-":fmt(ttft,0)+" ms")+
     card("requests since start",fmt(s.total_requests,0))+card("tokens since start",fmt(s.total_tokens,0))+card("uptime",dur(s.uptime_s));
   const graphs=displayed(s);dchart.draw(decodeModel(graphs),null);pchart.draw(prefillModel(graphs),null);
-  $("dl").innerHTML="<span><i style='background:var(--accent)'></i>finished request</span><span><i style='background:var(--live)'></i>live</span><span><i style='height:2px;background:var(--dim)'></i>"+MA+"-sample moving average (bright)</span><span><i style='height:1px;background:var(--dim);opacity:.5'></i>raw rate (dim, cut off at the top)</span><span><i style='background:var(--prefill);height:8px;opacity:.55'></i>prefill tok/s (right scale)</span>";
+  $("dl").innerHTML="<span><i style='background:var(--accent)'></i>finished</span><span><i style='background:var(--live)'></i>live</span><span><i style='height:2px;background:var(--dim)'></i>"+MA+"-sample average</span><span><i style='height:1px;background:var(--dim);opacity:.5'></i>raw rate (dim)</span><span><i style='background:var(--prefill);height:8px;opacity:.55'></i>prefill (right scale)</span>";
   const rows=[];
   for(const e of s.live)rows.push("<tr class='l'><td>"+esc(hms(e.start))+"</td><td class='m'>"+esc(e.model)+"</td><td>"+fmt(e.prompt_tokens,0)+"</td><td>"+fmt(e.cached,0)+"</td><td>-</td><td>"+fmt(e.ttft_ms,0)+" ms</td><td>"+fmt(e.tokens,0)+"</td><td>"+(lp!=null?fmt(lp):fmt(e.tok_s))+" (live)</td></tr>");
   for(const e of s.last.slice(0,15))rows.push("<tr><td>"+esc(e.start?hms(e.start):"")+"</td><td class='m' title='"+esc(e.path)+"'>"+esc(e.model||e.path)+"</td><td>"+(e.prompt_tokens!=null?(e.prompt_est?"~":"")+fmt(e.prompt_tokens,0):"-")+"</td><td>"+(e.cached?fmt(e.cached,0):"-")+"</td><td>"+(e.prefill_tok_s!=null?fmt(e.prefill_tok_s,0):(e.prompt_tokens&&e.ttft_ms?"<span style='color:var(--dim)' title='fewer than 128 uncached tokens: the time to first token is overhead, not reading speed'>cache hit</span>":"-"))+(e.effective_tok_s?"<br><span style='color:var(--dim)' title='all prompt tokens / time to first token'>"+fmt(e.effective_tok_s,0)+" eff.</span>":"")+"</td><td>"+(e.ttft_ms?fmt(e.ttft_ms,0)+" ms":"-")+"</td><td>"+fmt(e.tokens,0)+"</td><td>"+fmt(e.tok_s)+"</td></tr>");
@@ -589,13 +676,35 @@ splitter.onkeydown=e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){setSplit(sp
 setSplit(split);
 addEventListener("resize",()=>{dchart.redraw();pchart.redraw()});
 document.addEventListener("visibilitychange",poll);
-mark();$("target").textContent=location.host;$("ver").textContent="page v5 (decode left scale goes logarithmic above 1000 tok/s) -";poll();setInterval(poll,1000);
+const link=$("css"),themeSel=$("theme");
+const defTheme=decodeURIComponent((String(link.href).match(/theme=([^&]*)/)||[,""])[1]);
+let theme=defTheme;
+function applyTheme(name){
+  theme=name||defTheme;
+  link.href="/dashboard.css?theme="+encodeURIComponent(theme);
+  try{theme==defTheme?localStorage.removeItem("llmproxy.theme"):localStorage.setItem("llmproxy.theme",theme)}catch(e){}
+  themeSel.value=theme;dchart.redraw();pchart.redraw()}
+link.onload=()=>{dchart.redraw();pchart.redraw()};
+themeSel.onchange=()=>applyTheme(themeSel.value);
+try{const asked=new URLSearchParams(location.search).get("theme")||localStorage.getItem("llmproxy.theme");
+  if(asked&&asked!=defTheme)applyTheme(asked)}catch(e){}
+mark();$("ver").textContent="page v6";poll();setInterval(poll,1000);
 </script></body></html>
 """
 
 
 def page():
-    return PAGE
+    """The dashboard with the upstream, its own port and the themes it can switch between."""
+    esc = lambda s: urllib.parse.quote(str(s), safe="")
+    names = theme_names()
+    options = "".join(f'<option value="{esc(t)}"{" selected" if t == (CSS or "default") else ""}>'
+                      f"{esc(t)}</option>" for t in names)
+    # the dropdown is only worth showing when there is more than one style sheet to choose from
+    selector = (f'<span class="seg"><select id="theme" title="style sheet in themes/ in the proxy '
+                f'directory, or --css NAME at start">{options}</select></span>'
+                if len(names) > 1 else "")
+    return (PAGE.replace("__UPSTREAM__", esc(re.sub(r"^\w+://", "", UPSTREAM))).replace("__PORT__", str(PORT))
+            .replace("__CSS__", esc(CSS or "default")).replace("__THEME__", selector))
 
 
 # Harnesses swallow most leading "/" or "!" input, so the trigger is a plain word with a
@@ -677,6 +786,15 @@ class H(BaseHTTPRequestHandler):
 
     def route(self):
         route, _, query = self.path.partition("?")
+        if route == "/dashboard.css":     # the user css on top of the built-in one, empty if there is none
+            name = urllib.parse.parse_qs(query).get("theme", [None])[0]
+            body = theme_css(name).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/css; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return self.wfile.write(body)
         if route in ("/", "/stats"):
             if route == "/stats":          # /stats?window=N: decode curve averaged over >= N tokens (min 10)
                 try:
