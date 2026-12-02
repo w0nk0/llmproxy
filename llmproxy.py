@@ -78,6 +78,8 @@ def record(entry):
     TOTAL["peak"] = max(TOTAL["peak"], entry["tok_s"])
     for old in list(LOG)[:-KEEP_EV]:    # only the newest few keep their timeline
         old.pop("ev", None)
+        old.pop("text", None)
+        old.pop("snippets", None)
 
 
 def dump(prompt, entry, out):
@@ -149,6 +151,16 @@ def event_tokens(txt):
     return 1 if len(txt) <= 12 else max(1, len(txt) // 4)
 
 
+def capture_snippet(e, now, final=False):
+    if e["first"] is None or not e["out"]:
+        return
+    elapsed = now - e["first"]
+    snippets = e["snippets"]
+    text = e["out"][-120:]
+    if (final or elapsed - (snippets[-1][0] if snippets else 0) >= 10) and (not snippets or snippets[-1][1] != text):
+        snippets.append((elapsed, text))
+
+
 def rate(e):
     return e["tokens"] / (e["last"] - e["first"]) if e["first"] and e["last"] > e["first"] else 0.0
 
@@ -199,7 +211,7 @@ def curve(ev, scale=1.0, win=MIN_WINDOW, maxpts=200):
 def clean(e):
     """A request entry for JSON: rounded, without the raw timeline and the response text."""
     return {k: (round(v, 1) if isinstance(v, float) else v) for k, v in e.items()
-            if k not in ("t0", "ev", "out", "scaled", "prompt_guess")}
+            if k not in ("t0", "ev", "out", "text", "snippets", "scaled", "prompt_guess")}
 
 
 def snapshot(window=MIN_WINDOW):
@@ -219,7 +231,8 @@ def snapshot(window=MIN_WINDOW):
             decode.append({"id": e.get("id"), "live": is_live, "start": round(e.get("start", 0), 1),
                            "model": e["model"], "tokens": e["tokens"],
                            "first": e.get("first") or e.get("start", 0),
-                           "text": (e.get("out") or "")[:120],
+                           "text": e.get("text") or (e.get("out") or "")[-120:],
+                           "snippets": e.get("snippets", []),
                            "points": curve(e["ev"], scale, window)})
     roll = [p[1] for d in decode for p in d["points"]]
     return {
@@ -250,9 +263,9 @@ PAGE = r"""<!doctype html>
 <title>llmproxy</title>
 <style>
 :root{--bg:#0e1116;--panel:#161b22;--line:#262d38;--text:#e6edf3;--dim:#8b96a5;--accent:#3fb950;--live:#f2b84b;
---prefill:#58a6ff;--bad:#f85149;--grid:#222a35}
+--prefill:#58a6ff;--snippet:#ff87c8;--bad:#f85149;--grid:#222a35}
 @media (prefers-color-scheme:light){:root{--bg:#f4f6f8;--panel:#fff;--line:#d8dee6;--text:#1b2430;--dim:#5d6a7a;
---accent:#1a7f37;--live:#b7791f;--prefill:#0969da;--bad:#cf222e;--grid:#e6ebf0}}
+--accent:#1a7f37;--live:#b7791f;--prefill:#0969da;--snippet:#a00058;--bad:#cf222e;--grid:#e6ebf0}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
 main{max-width:1180px;margin:0 auto;padding:20px 16px 40px}
@@ -280,10 +293,17 @@ background:var(--panel);font-size:12px}
 .card{border-left:3px solid var(--line);padding:2px 0 2px 10px}
 .card b{display:block;font:600 20px/1.2 ui-monospace,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
 .card span{color:var(--dim);font-size:11.5px}
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}
-@media (max-width:900px){.grid2{grid-template-columns:1fr}}
+.grid2{display:grid;grid-template-columns:minmax(0,var(--left,1fr)) 12px minmax(0,var(--right,1fr));margin-bottom:12px}
+.splitter{cursor:col-resize;touch-action:none;position:relative}
+.splitter:after{content:"";position:absolute;inset:30% 5px;background:var(--line);border-radius:3px}
+.splitter:hover:after,.splitter:focus-visible:after{background:var(--accent)}
+@media (max-width:900px){.grid2{grid-template-columns:1fr;gap:12px}.splitter{display:none}}
 .panel h2{margin:0 0 2px;font-size:13px;font-weight:650}
 .panel .hint{color:var(--dim);font-size:11.5px;margin-bottom:8px}
+.ticker{position:relative;overflow:hidden;height:40px;margin-top:12px;border:3px solid #303236;border-radius:4px;
+background:repeating-linear-gradient(90deg,#181a1d 0,#181a1d 12px,#08090a 12px,#08090a 14px);
+box-shadow:inset 0 1px 5px #000;color:#f5dc8c;font:600 14px/1.3 ui-monospace,Menlo,Consolas,monospace;letter-spacing:1px;white-space:nowrap}
+.ticker span{position:absolute;left:16px;right:16px;top:50%;transform:translateY(-50%);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chartwrap{position:relative;height:230px}
 canvas{width:100%;height:100%;display:block}
 .tip{position:absolute;pointer-events:none;background:var(--bg);border:1px solid var(--line);border-radius:8px;
@@ -314,13 +334,15 @@ footer{color:var(--dim);font-size:11.5px;margin-top:10px}
  <div class="panel"><div class="cards" id="cards"></div></div>
 </section>
 
-<section class="grid2">
+<section class="grid2" id="charts">
  <div class="panel">
   <h2>Inference (decode) speed</h2>
   <div class="hint" id="dhint">tok/s over a sliding window of at least 10 tokens, against the output token position. Newest request is brightest.</div>
   <div class="chartwrap"><canvas id="dc"></canvas><div class="empty" id="de">no request measured yet</div><div class="tip" id="dt"></div></div>
   <div class="legend" id="dl"></div>
+  <div class="ticker" id="ticker" aria-label="Recent generated text"></div>
  </div>
+ <div id="splitter" class="splitter" role="separator" tabindex="0" aria-label="Resize charts" aria-orientation="vertical" aria-valuemin="20" aria-valuemax="80" aria-valuenow="50" title="Drag or use arrow keys to resize charts"></div>
  <div class="panel">
   <h2>Prefill speed</h2>
   <div class="hint">uncached prompt tokens / time to first token, one bar per request. Requests with fewer than 128 uncached tokens (cache hits) are left out: their time to first token is overhead, not reading speed. Hover shows the effective rate over all prompt tokens.</div>
@@ -458,8 +480,7 @@ function decodeModel(s){
         const px=X(bx(i,d,p)),py=Y(p[2]),up=kind==="max",ly=up?py-16:py+16;
         c.globalAlpha=1;c.fillStyle=css("--text");c.font="600 10px ui-monospace,Menlo,monospace";
         c.fillText(fmt(p[2])+" tok/s",px,ly);
-        if(d.text){c.fillStyle=css("--dim");c.font="9px system-ui,sans-serif";
-          c.fillText(d.text.length>44?d.text.slice(0,43)+"…":d.text,px,ly+(up?-11:11))}}
+      }
       c.globalAlpha=1;
       if(g.hover){c.strokeStyle=css("--dim");c.setLineDash([3,3]);c.beginPath();c.moveTo(g.hover.px,g.T);c.lineTo(g.hover.px,g.T+g.ph);c.stroke();c.setLineDash([])}},
     hit(mx,my,w,h){const{L,R,T,B}=pad({ymax2}),pw=w-L-R,ph=h-T-B;
@@ -495,8 +516,41 @@ function prefillModel(s){
 
 function card(label,val,color){return"<div class='card'"+(color?" style='border-color:"+color+"'":"")+"><b>"+val+"</b><span>"+label+"</span></div>"}
 
+const tickerHistory=[],tickerSeen=new Set();let tickerNext=0,tickerRunning=false,tickerStart=null,tickerItem=null,tickerText="";
+function updateTicker(s){
+  if(tickerStart!==s.started_at){tickerStart=s.started_at;tickerSeen.clear()}
+  const incoming=[];
+  for(const d of s.decode)for(const [t,text] of d.snippets||[]){
+    const key=JSON.stringify([s.started_at,d.id,t]);
+    if(text&&!tickerSeen.has(key)){tickerSeen.add(key);incoming.push({time:d.first+t,text})}}
+  incoming.sort((a,b)=>a.time-b.time);
+  if(incoming.length){tickerHistory.push(...incoming);tickerHistory.splice(0,Math.max(0,tickerHistory.length-3));tickerNext=tickerHistory.length-1}
+  if(!tickerRunning&&tickerHistory.length)scrollTicker();
+}
+function flipFrame(from,to,step){
+  let moving=false;
+  const text=Array.from(to,(target,i)=>{
+    if(!/[a-z]/i.test(target)||target.length!==1)return target;
+    const prior=(from[i]||"a").toLowerCase(),start=/^[a-z]$/.test(prior)?prior.charCodeAt(0)-97:0;
+    const end=target.toLowerCase().charCodeAt(0)-97,distance=(end-start+26)%26;
+    if(step>=distance)return target;
+    moving=true;const c=String.fromCharCode(97+(start+step)%26);
+    return target===target.toUpperCase()?c.toUpperCase():c;
+  }).join("");
+  return{text,moving};
+}
+function scrollTicker(){
+  tickerRunning=true;const target=tickerHistory[tickerNext].text,from=tickerText;
+  tickerNext=(tickerNext-1+tickerHistory.length)%tickerHistory.length;tickerText=target;
+  if(!tickerItem){tickerItem=document.createElement("span");$("ticker").appendChild(tickerItem)}
+  let step=0;
+  function flip(){const frame=flipFrame(from,target,step++);tickerItem.textContent=frame.text;
+    if(frame.moving)setTimeout(flip,60);else setTimeout(scrollTicker,5000)}
+  flip();
+}
+
 function render(s){
-  S=s;
+  S=s;updateTicker(s);
   const live=s.live[0],pend=s.pending[0];
   const lv=s.decode.find(d=>d.live),lp=lv&&lv.points.length?lv.points[lv.points.length-1][1]:null;
   const chip=$("status");chip.className="chip";
@@ -521,6 +575,18 @@ let busy=false;
 function poll(){if(busy||document.hidden)return;busy=true;
   fetch("/stats?window="+win,{cache:"no-store"}).then(r=>r.json()).then(render).catch(()=>{
     const chip=$("status");chip.className="chip err";$("stext").textContent="proxy unreachable"}).finally(()=>busy=false)}
+const splitter=$("splitter"),charts=$("charts");let split=50;
+try{split=+localStorage.getItem("llmproxy.split")||50}catch(e){}
+function setSplit(value){
+  split=Math.max(20,Math.min(80,value));charts.style.setProperty("--left",split+"fr");charts.style.setProperty("--right",(100-split)+"fr");
+  splitter.setAttribute("aria-valuenow",Math.round(split));
+  try{localStorage.setItem("llmproxy.split",split)}catch(e){}
+  dchart.redraw();pchart.redraw();
+}
+splitter.onpointerdown=e=>{splitter.setPointerCapture(e.pointerId);e.preventDefault()};
+splitter.onpointermove=e=>{if(!splitter.hasPointerCapture(e.pointerId))return;const r=charts.getBoundingClientRect();setSplit((e.clientX-r.left)/r.width*100)};
+splitter.onkeydown=e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){setSplit(split+(e.key==="ArrowLeft"?-5:5));e.preventDefault()}};
+setSplit(split);
 addEventListener("resize",()=>{dchart.redraw();pchart.redraw()});
 document.addEventListener("visibilitychange",poll);
 mark();$("target").textContent=location.host;$("ver").textContent="page v5 (decode left scale goes logarithmic above 1000 tok/s) -";poll();setInterval(poll,1000);
@@ -678,7 +744,7 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             e = LIVE[key] = {"id": key, "path": self.path, "model": model, "tokens": 0, "start": t0,
-                             "t0": t0, "first": None, "last": None, "out": "", "ev": [],
+                             "t0": t0, "first": None, "last": None, "out": "", "ev": [], "snippets": [],
                              "prompt_guess": p_est}
             PENDING.pop(key, None)          # from here on LIVE carries it (a pending row until its first token)
             events = chars = usage = cum = 0
@@ -702,9 +768,11 @@ class H(BaseHTTPRequestHandler):
                         e["last"] = now
                         cum += event_tokens(txt)
                         e["ev"].append((now - e["first"], cum))
+                        capture_snippet(e, now)
                     e["tokens"] = usage or max(events, chars // 4)
                     self.chunk(line)
                 self.wfile.write(b"0\r\n\r\n")
+                capture_snippet(e, e["last"] or time.time(), final=True)
                 e["secs"] = e["last"] - e["first"] if e["first"] else time.time() - t0
                 e["tok_s"] = round(rate(e), 1)
                 e["ttft_ms"] = round((e["first"] - t0) * 1000) if e["first"] else 0
@@ -714,7 +782,7 @@ class H(BaseHTTPRequestHandler):
                 else:
                     e["prompt_est"] = False
                 e["new_tokens"], e["prefill_tok_s"], e["effective_tok_s"] = prefill_stats(e.get("prompt_tokens"), e.get("cached"), e["ttft_ms"])
-                record({k: v for k, v in e.items() if k not in ("t0", "out", "prompt_guess")})
+                record({k: v for k, v in e.items() if k not in ("t0", "out", "prompt_guess")} | {"text": e["out"][-120:]})
                 dump(body, e, e["out"])
             finally:
                 LIVE.pop(key, None)
@@ -758,6 +826,11 @@ def upstream_url(path):
 
 
 def selftest():
+    sample = {"first": 100.0, "out": "Hello", "snippets": []}
+    capture_snippet(sample, 100.0)
+    sample["out"] += " there, this is a complete response."
+    capture_snippet(sample, 102.0, final=True)
+    assert sample["snippets"] == [(2.0, "Hello there, this is a complete response.")], sample["snippets"]
     assert prefill_stats(485, 484, 117) == (1, None, 4145), prefill_stats(485, 484, 117)      # cache hit: no prefill rate
     assert prefill_stats(16720, 4947, 18875) == (11773, 624, 886), prefill_stats(16720, 4947, 18875)
     assert prefill_stats(40, 0, 280) == (40, None, 143)                                         # tiny prompt: overhead only
@@ -808,25 +881,32 @@ def selftest():
     snap = snapshot(25)
     assert snap["window"] == 25 and snapshot(3)["window"] == 10
     assert snap["pending"][0]["prompt_guess"] == 7 and snap["live"][0]["id"] == 99
+    assert snap["decode"][-1]["text"] == "secret"
     assert "out" not in snap["live"][0] and "ev" not in snap["live"][0], snap["live"][0].keys()
     assert snap["decode"][-1]["live"] and snap["decode"][-1]["points"] == []      # 12 tokens: under a 25-token window
     json.dumps(snap)
+    finished = {k: v for k, v in LIVE[99].items() if k not in ("t0", "out", "prompt_guess")} | {"text": LIVE[99]["out"][-120:]}
+    finished.update(secs=1, tok_s=12)
+    totals_before = TOTAL.copy()
+    record(finished)
     LIVE.pop(99), PENDING.pop(98)
+    assert snapshot()["decode"][-1]["text"] == "secret" and "text" not in snapshot()["last"][0]
+    LOG.clear(); TOTAL.update(totals_before)
     assert "<canvas" in page() and "/stats?window=" in page()
     import re, shutil, subprocess, tempfile            # the dashboard script must parse and run (checked when node is installed)
     node = shutil.which("node")
     if node:
         harness = """\
-globalThis.devicePixelRatio=1;globalThis.location={host:"x"};globalThis.setInterval=()=>{};
+globalThis.setTimeout=()=>{};globalThis.devicePixelRatio=1;globalThis.location={host:"x"};globalThis.setInterval=()=>{};
 globalThis.localStorage={getItem:()=>null,setItem(){}};globalThis.sessionStorage={getItem:()=>null,setItem(){},removeItem(){}};globalThis.addEventListener=()=>{};
 globalThis.fetch=()=>{const o={then:()=>o,catch:()=>o,finally:()=>o};return o};
 globalThis.getComputedStyle=()=>({getPropertyValue:()=>"#fff"});
 globalThis.calls=[];globalThis.texts=[];
 const stubctx=()=>new Proxy({},{get:(t,k)=>(...a)=>{calls.push(k);if(k==="fillText")texts.push(a[0]);return 0},set:()=>true});
-const stubel=()=>({style:{},dataset:{},classList:{toggle(){},add(){}},textContent:"",innerHTML:"",
-                   getContext:stubctx,getBoundingClientRect:()=>({width:420,height:230}),offsetWidth:100,offsetHeight:20});
+const stubel=()=>({style:{setProperty(k,v){this[k]=v}},setAttribute(k,v){this[k]=v},dataset:{},classList:{toggle(){},add(){}},textContent:"",innerHTML:"",
+                   getContext:stubctx,getBoundingClientRect:()=>({left:0,width:420,height:230}),offsetWidth:100,offsetHeight:20,clientWidth:420,appendChild(){},animate:()=>({}),remove(){}});
 const stubels={};globalThis.document={documentElement:{},getElementById:id=>stubels[id]||(stubels[id]=stubel()),
-                querySelectorAll:()=>[],addEventListener(){}};
+                querySelectorAll:()=>[],createElement:()=>stubel(),addEventListener(){}};
 """
         demo = {"requests": 2, "tokens": 300, "avg_tok_s": 30.0, "window": 10, "uptime_s": 100,
                 "total_requests": 2, "total_tokens": 300, "peak_request_tok_s": 40.0, "peak_rolling_tok_s": 600.0,
@@ -838,6 +918,14 @@ const stubels={};globalThis.document={documentElement:{},getElementById:id=>stub
                 "prefill": [{"id": 1, "start": 1700000000, "prompt_tokens": 9000, "cached": 0, "new_tokens": 9000,
                              "ttft_ms": 900, "prefill_tok_s": 10000, "prompt_est": False, "model": "m"}]}
         check = """\
+setSplit(75);
+if($("charts").style["--left"]!=="75fr"||$("charts").style["--right"]!=="25fr")throw new Error("split must resize both charts");
+setSplit(100);if(split!==80)throw new Error("split must keep both charts visible");
+$("splitter").onkeydown({key:"ArrowLeft",preventDefault(){}});if(split!==75)throw new Error("keyboard resize failed");
+$("splitter").setPointerCapture=()=>{};$("splitter").hasPointerCapture=()=>true;
+$("splitter").onpointerdown({pointerId:1,preventDefault(){}});
+$("splitter").onpointermove({pointerId:1,clientX:252});
+if(Math.abs(split-60)>0.01)throw new Error("drag resize failed");
 const sample=DEMO;
 render(sample);$("clear").onclick();
 let filtered=displayed(sample);
@@ -853,9 +941,14 @@ if(m.ymax2!==10000)throw new Error("prefill must keep its own right scale: "+m.y
 dchart.draw(m,null);
 if(!calls.includes("fillRect"))throw new Error("no prefill bar drawn");
 const noisy=JSON.parse(JSON.stringify(DEMO));
-noisy.decode=[{id:3,live:false,start:1,first:1,tokens:103,text:"snippet",points:Array.from({length:103},(_,i)=>[i,1,i%2,i])}];
-texts.length=0;dchart.draw(decodeModel(noisy),null);
-if(texts.filter(t=>t==="snippet").length!==6||texts.filter(t=>String(t).endsWith(" tok/s")).length!==6)throw new Error("expected annotations every 20 seconds");
+noisy.started_at=1;noisy.decode=[{id:5,first:1,snippets:[[0,"first"],[10,"second"]],points:[]}];
+updateTicker(noisy);updateTicker(noisy);
+if(tickerHistory.length!==2||tickerText!=="second")throw new Error("ticker must deduplicate and show newest first");
+noisy.decode[0].snippets.push([20,"third"],[30,"fourth"]);updateTicker(noisy);
+if(tickerHistory.length!==3||tickerNext!==2)throw new Error("ticker must keep three messages and show the newest next");
+scrollTicker();if(tickerText!=="fourth"||tickerNext!==1)throw new Error("ticker must show newest, then rotate backwards");
+scrollTicker();if(tickerText!=="third")throw new Error("ticker must rotate through its buffer");
+if(flipFrame("gf","id",2).text!=="ih"||!flipFrame("gf","id",2).moving||flipFrame("gf","id",24).text!=="id"||flipFrame("gf","id",24).moving)throw new Error("letters must advance independently and wrap from z to a");
 const hm=decodeModel(DEMO),bar=hm.hit(60,107,420,230),line=hm.hit(128,79,420,230);
 if(!bar||!bar.html.includes("right scale"))throw new Error("prefill bar hover: "+JSON.stringify(bar));
 if(!line||!line.html.includes("left scale"))throw new Error("decode line hover: "+JSON.stringify(line));
