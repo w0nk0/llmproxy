@@ -14,7 +14,7 @@ answers it itself with the current tok/s stats as an assistant reply; nothing re
 Each completion is appended to logdir/llmproxy-<start time>-<llm port>.jsonl (default: current dir) as
 one JSON line: prompt in, response out, token stats.
 """
-import os, sys, json, re, time, socket, urllib.request, urllib.error, urllib.parse, itertools, collections
+import os, sys, json, re, html, time, socket, urllib.request, urllib.error, urllib.parse, itertools, collections
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # logs hold full prompts: keep them in one private place, not in whatever directory the proxy was started from
@@ -316,93 +316,96 @@ PAGE = r"""<!doctype html>
 <link id="css" rel="stylesheet" href="/dashboard.css?theme=__CSS__">
 <style>
 :root{
---bg:#0a0d13;--panel:#121822;--raise:#171e29;--line:#242e3b;--row:#1a2230;--grid:#1c2431;
---text:#e9eef6;--dim:#8b96a6;--faint:#5c6879;
---accent:#4ea36b;--live:#dfb351;--prefill:#5b9dd9;--bad:#e0655c;--snippet:#f28fc0;
---on-accent:#07140c;--radius:10px;--shadow:0 10px 30px #0000007a;
---mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+--bg:#101214;--panel:#181b1f;--raise:#21262b;--sel:#303841;--line:#2d3239;--row:#22272d;--grid:#272c32;
+--text:#eceff3;--dim:#a5afbb;--faint:#8b97a4;
+--accent:#49ccb1;--live:#f0ba61;--prefill:#7eafff;--bad:#ff8389;--snippet:#e6a5c8;
+--radius:10px;--shadow:0 10px 30px #00000080;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 @media (prefers-color-scheme:light){:root{
---bg:#f4f6f9;--panel:#ffffff;--raise:#fafbfc;--line:#d9dfe7;--row:#eef1f5;--grid:#e6ebf1;
---text:#141b25;--dim:#5b6877;--faint:#8b95a3;
---accent:#1c7a43;--live:#8a6212;--prefill:#1c64d1;--bad:#b02e28;--snippet:#8f0f57;
---on-accent:#ffffff;--shadow:0 6px 20px #0000001f}}
+--bg:#f5f6f8;--panel:#fff;--raise:#f0f2f5;--sel:#e5ebf2;--line:#d8dfe7;--row:#eef1f5;--grid:#e7ebf0;
+--text:#181d24;--dim:#526071;--faint:#647282;
+--accent:#087b69;--live:#885100;--prefill:#245eb2;--bad:#b32636;--snippet:#8f0f57;
+--shadow:0 8px 22px #0000001c}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:13.5px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;
+body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;
 -webkit-font-smoothing:antialiased}
-main{max-width:1240px;margin:0 auto;padding:0 16px 34px}
-num,.big,.card b,.card b span{font-family:var(--mono);font-variant-numeric:tabular-nums}
+main{max-width:1240px;margin:0 auto;padding:0 24px 28px}
+@media (max-width:640px){main{padding:0 14px 24px}}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 
-header{position:sticky;top:0;z-index:6;display:flex;align-items:center;gap:9px;flex-wrap:wrap;
-padding:9px 0 8px;margin-bottom:14px;border-bottom:1px solid var(--line);
-background:color-mix(in srgb,var(--bg) 85%,transparent);backdrop-filter:blur(9px)}
-h1{font-size:14px;margin:0;font-weight:650;letter-spacing:-.015em}
-.route{font:11.5px/1.4 var(--mono);color:var(--faint);white-space:nowrap}
+header{position:sticky;top:0;z-index:6;display:flex;align-items:center;gap:12px;flex-wrap:wrap;
+padding:10px 0 9px;margin-bottom:20px;border-bottom:1px solid var(--line);
+background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:blur(9px)}
+h1{font-size:17px;margin:0;font-weight:650;letter-spacing:-.015em}
+.route{font:12px/1.4 var(--mono);color:var(--faint);white-space:nowrap}
 .route b{color:var(--dim);font-weight:600}
-.chip{display:inline-flex;align-items:center;gap:7px;padding:3px 10px;border-radius:999px;
-border:1px solid var(--line);background:var(--panel);font-size:11.5px;color:var(--dim)}
+.chip{display:inline-flex;align-items:center;gap:7px;padding:3px 9px;border-radius:999px;
+border:1px solid var(--line);background:var(--panel);font-size:12px;color:var(--dim)}
 .dot{width:7px;height:7px;border-radius:50%;background:var(--faint)}
 .chip.gen .dot{background:var(--live);animation:p 1s infinite}.chip.pre .dot{background:var(--prefill);animation:p .7s infinite}
 .chip.err{border-color:var(--bad);color:var(--bad)}.chip.err .dot{background:var(--bad)}
 @keyframes p{50%{opacity:.25}}
 .spacer{flex:1}
 .seg{display:inline-flex;border:1px solid var(--line);border-radius:7px;overflow:hidden;background:var(--panel)}
-.seg button{background:transparent;color:var(--dim);border:0;padding:4px 10px;font:inherit;font-size:11.5px;cursor:pointer;
-transition:background .15s,color .15s}
-.seg button+button{border-left:1px solid var(--line)}
-.seg button:hover{background:var(--raise);color:var(--text)}
-.seg button.on{background:var(--accent);color:var(--on-accent);font-weight:600}
-.seg select{background:transparent;color:var(--dim);border:0;padding:4px 6px;font:inherit;font-size:11.5px;cursor:pointer}
-.sub{color:var(--faint);font-size:11px;text-transform:uppercase;letter-spacing:.07em}
+.seg button,.seg select{background:transparent;color:var(--dim);border:0;padding:6px 11px;font:inherit;cursor:pointer;
+min-height:30px;transition:background .15s,color .15s}
+.seg button+button,.seg button+select,.seg select+button{border-left:1px solid var(--line)}
+.seg button:hover,.seg select:hover{background:var(--raise);color:var(--text)}
+.seg button.on{background:var(--sel);color:var(--text);font-weight:600}
+.sub{color:var(--faint);font-size:11.5px}
+.seg.ghost{background:transparent;border-color:transparent}
+.seg.ghost button{color:var(--faint)}
 
-.hero{display:grid;grid-template-columns:minmax(210px,.95fr) 2.05fr;gap:10px;margin-bottom:10px}
+.hero{display:grid;grid-template-columns:minmax(192px,1fr) minmax(0,5fr);gap:16px;margin-bottom:16px}
 @media (max-width:820px){.hero{grid-template-columns:1fr}}
-.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px}
-.big{font-size:52px;font-weight:600;line-height:1;letter-spacing:-.03em}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px}
+.big{font:600 36px/1 var(--mono);font-variant-numeric:tabular-nums;letter-spacing:-.03em}
 .big.live{color:var(--live)}
-.bigl{color:var(--faint);font-size:11px;margin-top:7px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px 12px}
-.card{border-left:2px solid var(--line);padding:1px 0 1px 10px}
-.card b{display:block;font-size:19px;font-weight:600;line-height:1.2;letter-spacing:-.015em}
-.card span{display:block;color:var(--faint);font-size:10px;text-transform:uppercase;letter-spacing:.07em;margin-top:2px}
+.bigl{color:var(--faint);font-size:12px;margin-top:4px}
+.cards{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:14px 12px}
+@media (max-width:1100px){.cards{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.card b{display:block;font:600 20px/1.2 var(--mono);font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.card span{display:block;color:var(--faint);font-size:11px;margin-top:2px}
 
-.grid2{display:grid;grid-template-columns:minmax(0,var(--left,1fr)) 10px minmax(0,var(--right,1fr));margin-bottom:10px}
+.grid2{display:grid;grid-template-columns:minmax(0,var(--left,1fr)) 16px minmax(0,var(--right,1fr));margin-bottom:16px}
 .splitter{cursor:col-resize;touch-action:none;position:relative}
-.splitter:after{content:"";position:absolute;inset:34% 4px;background:var(--line);border-radius:3px;transition:background .15s}
+.splitter:after{content:"";position:absolute;inset:calc(50% - 14px) 7px;background:var(--line);border-radius:3px;transition:background .15s}
 .splitter:hover:after,.splitter:focus-visible:after{background:var(--accent)}
-@media (max-width:900px){.grid2{grid-template-columns:1fr;gap:10px}.splitter{display:none}}
-.panel h2{margin:0;font-size:12.5px;font-weight:600;letter-spacing:-.01em}
-details.why{margin:5px 0 7px}
-details.why>summary{display:inline-flex;align-items:center;gap:5px;cursor:pointer;list-style:none;
-color:var(--faint);font-size:10.5px;text-transform:uppercase;letter-spacing:.07em;padding:1px 0;transition:color .15s}
+@media (max-width:900px){.grid2{grid-template-columns:1fr;gap:12px}.splitter{display:none}}
+.panel h2{margin:0;font-size:14px;font-weight:600;letter-spacing:-.01em}
+details.why{margin:4px 0 8px}
+details.why>summary{display:inline-flex;align-items:center;gap:6px;cursor:pointer;list-style:none;
+color:var(--faint);font-size:11.5px;padding:2px 0;transition:color .15s}
 details.why>summary::-webkit-details-marker{display:none}
 details.why>summary:before{content:"";border:3.5px solid transparent;border-left-color:currentColor;transition:transform .15s}
 details.why[open]>summary:before{transform:rotate(90deg)}
 details.why>summary:hover{color:var(--text)}
-.panel .hint{color:var(--dim);font-size:11.5px;line-height:1.5;max-width:62ch}
-.ticker{position:relative;overflow:hidden;height:38px;margin-top:10px;border:1px solid var(--line);border-radius:7px;
-background:linear-gradient(var(--raise),var(--panel));box-shadow:inset 0 1px 3px #00000040;color:var(--snippet);
-font:600 13px/1.3 var(--mono);letter-spacing:.01em;white-space:nowrap}
-.ticker:before{content:"latest text";position:absolute;left:9px;top:5px;z-index:1;color:var(--faint);
-font:10px/1 system-ui,sans-serif;text-transform:uppercase;letter-spacing:.07em}
-.ticker span{position:absolute;left:9px;right:9px;bottom:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.chartwrap{position:relative;height:230px}
+.panel .hint{color:var(--dim);font-size:12px;line-height:1.55;max-width:66ch}
+.ticker{display:flex;align-items:center;gap:8px;height:28px;margin-top:12px;border-top:1px solid var(--row);
+color:var(--dim);font:12px/1.3 var(--mono)}
+.ticker:before{content:"recent output";flex:none;color:var(--faint);font:10px/1 system-ui,sans-serif;
+letter-spacing:.06em;text-transform:uppercase}
+.ticker span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;animation:fade .4s ease-out}
+@keyframes fade{from{opacity:0}}
+.chartwrap{position:relative;height:232px}
 canvas{width:100%;height:100%;display:block}
 .tip{position:absolute;pointer-events:none;background:var(--panel);border:1px solid var(--line);border-radius:8px;
-padding:6px 9px;font-size:11.5px;line-height:1.5;white-space:nowrap;display:none;z-index:2;box-shadow:var(--shadow)}
+padding:8px 10px;font-size:12px;line-height:1.5;white-space:nowrap;display:none;z-index:2;box-shadow:var(--shadow)}
 .empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--faint);font-size:12px}
-.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11px;color:var(--faint);margin-top:7px}
-.legend i{display:inline-block;width:9px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
-table{width:100%;border-collapse:collapse;font-size:12.5px}
-th{color:var(--faint);font-weight:600;font-size:10px;text-transform:uppercase;letter-spacing:.07em;
-text-align:right;padding:5px 8px;border-bottom:1px solid var(--line)}
-td{padding:5px 8px;text-align:right;font-variant-numeric:tabular-nums;border-bottom:1px solid var(--row)}
+.legend{display:flex;gap:4px 12px;flex-wrap:wrap;font-size:12px;color:var(--dim);margin-top:8px}
+.legend i{display:inline-block;width:9px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{color:var(--faint);font-weight:600;font-size:11px;letter-spacing:.03em;text-transform:uppercase;
+text-align:right;padding:6px 10px;border-bottom:1px solid var(--line)}
+td{padding-block:4px;line-height:1.25;text-align:right;font-variant-numeric:tabular-nums;border-bottom:1px solid var(--row)}
 th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
 tbody tr:hover td{background:var(--raise)}
+.sub2{font-size:11px;color:var(--faint)}
 td.m{max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-tr.l td{color:var(--live);background:color-mix(in srgb,var(--live) 7%,transparent)}
+tr.l td{background:color-mix(in srgb,var(--live) 8%,transparent)}
+td .now{color:var(--live);font-weight:600}
 .tw{overflow-x:auto}
-footer{color:var(--faint);font-size:11px;margin-top:14px;display:flex;gap:14px;flex-wrap:wrap;align-items:baseline}
-footer a{color:var(--dim)}
+footer{color:var(--faint);font-size:11.5px;margin-top:18px;display:flex;gap:16px;flex-wrap:wrap;align-items:baseline}
+footer a{color:var(--dim);text-decoration:underline}
 </style></head><body><main>
 <header>
  <h1>llmproxy</h1><span class="route">:__PORT__ &rarr; <b>__UPSTREAM__</b></span>
@@ -410,7 +413,7 @@ footer a{color:var(--dim)}
  <span class="spacer"></span>
  <span class="sub">decode window</span>
  <span class="seg" id="win"><button data-w="10">10 tok</button><button data-w="25">25 tok</button><button data-w="50">50 tok</button></span>
- <span class="seg"><button id="clear" title="Clear the graphs in this tab">Tabula rasa</button></span>
+ <span class="seg ghost"><button id="clear" title="Clear the graphs in this browser tab only">Clear charts</button></span>
  __THEME__
 </header>
 
@@ -422,7 +425,7 @@ footer a{color:var(--dim)}
 <section class="grid2" id="charts">
  <div class="panel">
   <h2>Inference (decode) speed</h2>
-  <details class="why"><summary>About this chart</summary>
+  <details class="why"><summary>How to read this chart</summary>
    <p class="hint" id="dhint">tok/s over a sliding window of at least 10 tokens, against the output token position. Newest request is brightest.</p></details>
   <div class="chartwrap"><canvas id="dc"></canvas><div class="empty" id="de">no request measured yet</div><div class="tip" id="dt"></div></div>
   <div class="legend" id="dl"></div>
@@ -431,11 +434,11 @@ footer a{color:var(--dim)}
  <div id="splitter" class="splitter" role="separator" tabindex="0" aria-label="Resize charts" aria-orientation="vertical" aria-valuemin="20" aria-valuemax="80" aria-valuenow="50" title="Drag or use arrow keys to resize charts"></div>
  <div class="panel">
   <h2>Prefill speed</h2>
-  <details class="why"><summary>About this chart</summary>
+  <details class="why"><summary>How to read this chart</summary>
    <p class="hint">uncached prompt tokens / time to first token, one bar per request. Requests with fewer than 128 uncached tokens (cache hits) are left out: their time to first token is overhead, not reading speed. Hover shows the effective rate over all prompt tokens.</p></details>
   <div class="chartwrap"><canvas id="pc"></canvas><div class="empty" id="pe">no prefill measured yet</div><div class="tip" id="pt"></div></div>
-  <div class="legend"><span><i style="background:var(--prefill)"></i>measured prompt size</span>
-   <span><i style="background:var(--prefill);opacity:.4"></i>prompt size estimated (server sent no usage)</span></div>
+  <div class="legend"><span><i style="background:var(--prefill)"></i>rate from reported token count</span>
+   <span><i style="background:var(--prefill);opacity:.4"></i>rate from estimated token count</span></div>
  </div>
 </section>
 
@@ -467,6 +470,7 @@ function displayed(s){
   return {...s,decode:s.decode.filter(e=>e.id>clearAt.id),prefill:s.prefill.filter(e=>e.id>clearAt.id)};
 }
 const fmt=(n,d=1)=>n==null?"-":(+n).toLocaleString(undefined,{maximumFractionDigits:d});
+const tick=n=>n>=1e6?(n/1e6).toFixed(n%1e6?1:0)+"M":n>=1e3?(n/1e3).toFixed(n%1e3?1:0)+"k":fmt(n,n<10?1:0);
 const hms=t=>new Date(t*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit"});
 const dur=s=>s<90?s+" s":s<5400?Math.round(s/60)+" min":(s/3600).toFixed(1)+" h";
 const median=a=>{if(!a.length)return null;a=[...a].sort((x,y)=>x-y);return a[a.length>>1]};
@@ -487,11 +491,12 @@ function yscale(max,T,ph,canLog){
   if(canLog&&max>LOG_ABOVE){const top=10**Math.ceil(Math.log10(max*1.08)),dec=Math.log10(top),ticks=[];
     for(let k=0;k<=dec;k++)ticks.push(10**k);
     return{log:true,max:top,ticks,Y:y=>T+ph-Math.log10(Math.max(y,1))/dec*ph}}
-  const ymax=nice(max*1.08);
-  return{log:false,max:ymax,ticks:[0,1,2,3,4].map(i=>ymax*i/4),Y:y=>T+ph-(y/ymax)*ph}}
+  const ymax=nice(max*1.08),step=nice(ymax/4),top=Math.ceil(ymax/step)*step;
+  const ticks=[];for(let v=0;v<=top+1e-9;v+=step)ticks.push(v);   // a round step, not ymax/4
+  return{log:false,max:top,ticks,Y:y=>T+ph-(y/top)*ph}}
 
 // chart geometry: a second scale (m.ymax2) needs room for tick labels on the right too
-function pad(m){return{L:46,R:m.ymax2?46:10,T:8,B:24}}
+function pad(m){return{L:48,R:m.ymax2?52:12,T:18,B:24}}
 
 // ---- a small canvas chart: lines (decode) or bars (prefill) with hover read-out
 function Chart(canvas,tip,empty){
@@ -511,12 +516,18 @@ function Chart(canvas,tip,empty){
     c.strokeStyle=css("--grid");c.lineWidth=1;
     ys.ticks.forEach(v=>{const y=Math.round(Y(v))+.5;
       c.beginPath();c.moveTo(L,y);c.lineTo(w-R,y);c.stroke();
-      c.textAlign="right";c.fillStyle=css("--dim");c.fillText(fmt(v,ymax<10?1:0),L-6,y)});
+      c.textAlign="right";c.fillStyle=css("--dim");c.fillText(tick(v),L-6,y)});
     if(ymax2)for(let i=0;i<=4;i++){const y=Math.round(T+ph-ph*i/4)+.5;
-      c.textAlign="left";c.fillStyle=css("--prefill");c.fillText(fmt(ymax2*i/4,ymax2<10?1:0),w-R+6,y)}
-    c.textAlign="center";c.textBaseline="top";c.fillStyle=css("--dim");
-    const nt=Math.max(2,Math.min(8,Math.floor(pw/90)));
-    for(let i=0;i<=nt;i++){const x=xmin+(xmax-xmin)*i/nt;c.fillText(m.xfmt(x),X(x),T+ph+6)}
+      c.textAlign="left";c.fillStyle=css("--prefill");c.fillText(tick(ymax2*i/4),w-R+6,y)}
+    c.textBaseline="top";c.fillStyle=css("--dim");
+    const xt=m.xticks||[];let last="";
+    xt.forEach((x,i)=>{const lbl=m.xfmt(x);if(!lbl||lbl==last)return;last=lbl;
+      c.textAlign=i?"right":"left";                       // the first and last sit on their edge
+      c.fillText(lbl,X(x),T+ph+6)})
+    // name the two scales above the plot: which number is which, and when the left one goes logarithmic
+    c.textAlign="left";c.textBaseline="alphabetic";c.font="10px system-ui,sans-serif";
+    c.fillStyle=css("--faint");c.fillText("decode \u00b7 tok/s"+(ys.log?" \u00b7 log":""),2,T-7);
+    if(ymax2){c.textAlign="right";c.fillStyle=css("--prefill");c.fillText("prefill \u00b7 tok/s",w-2,T-7)}
     m.draw(c,X,Y,{L,T,pw,ph,hover,Y2:y=>ymax2?T+ph-(y/ymax2)*ph:Y(y)});
   }
   canvas.onmousemove=ev=>{if(!model)return;const r=canvas.getBoundingClientRect(),mx=ev.clientX-r.left,my=ev.clientY-r.top;
@@ -544,7 +555,8 @@ function decodeModel(s){
   const bx=(i,d,p)=>i+(d.tokens?Math.min(1,p[0]/d.tokens):0);   // output token position inside the request's band
   const barw=pw=>Math.max(3,pw/n*.16);
   return{items:series.map(x=>x.d),ymax,ymax2:ymax2||null,canLog:true,xmin:0,xmax:n,
-    xfmt:x=>{const d=series[Math.min(n-1,Math.max(0,Math.floor(x)))];return d?hms(d.d.start):""},
+    xticks:[0,(n-1)/2,n-1],
+    xfmt:x=>{const d=series[Math.min(n-1,Math.max(0,Math.round(x)))];return d?hms(d.d.start):""},
     draw(c,X,Y,g){
       c.lineJoin="round";const bw=barw(g.pw);
       series.forEach(({d,i})=>{const q=pf[d.id];if(!q)return;                     // prefill, own scale, at the start of the band
@@ -556,18 +568,18 @@ function decodeModel(s){
         c.beginPath();d.points.forEach((p,k)=>k?c.lineTo(X(bx(i,d,p)),Y(p[2])):c.moveTo(X(bx(i,d,p)),Y(p[2])));c.stroke();
         if(d.live){const p=d.points[d.points.length-1];c.fillStyle=col(d);c.beginPath();c.arc(X(bx(i,d,p)),Y(p[2]),3.5,0,7);c.fill()}});
       c.globalAlpha=1;
-      // annotate local maxima/minima of the moving average with the value and the request text
-      c.textAlign="center";c.textBaseline="middle";
-      const labels=[];
-      series.forEach(({d,i})=>{const pts=d.points;
-        for(let k=1;k<pts.length-1;k++){const v=pts[k][2],a=pts[k-1][2],b=pts[k+1][2];
-          const kind=v>a&&v>b?"max":(v<a&&v<b?"min":null);if(kind)labels.push({d,i,p:pts[k],kind,time:d.first+pts[k][3]})}});
-      labels.sort((a,b)=>a.time-b.time);let last=-Infinity;
-      for(const{d,i,p,kind,time}of labels){if(time-last<20)continue;last=time;
-        const px=X(bx(i,d,p)),py=Y(p[2]),up=kind==="max",ly=up?py-16:py+16;
-        c.globalAlpha=1;c.fillStyle=css("--text");c.font="600 10px ui-monospace,Menlo,monospace";
-        c.fillText(fmt(p[2])+" tok/s",px,ly);
-      }
+      // the extremes of the line you can actually read: one high and one low over the whole window
+      let hi=null,lo=null;
+      series.forEach(({d,i})=>d.points.forEach(p=>{
+        if(!hi||p[2]>hi.p[2])hi={d,i,p};if(!lo||p[2]<lo.p[2])lo={d,i,p}}));
+      c.font="600 10px ui-monospace,Menlo,monospace";c.textBaseline="middle";
+      for(const[t,name,dy]of [[hi,"avg high",-11],[lo,"avg low",11]]){if(!t)continue;
+        const px=Math.min(Math.max(X(bx(t.i,t.d,t.p)),g.L+34),g.L+g.pw-34),
+              py=Math.min(Math.max(Y(t.p[2])+dy,g.T+7),g.T+g.ph-7);
+        c.globalAlpha=.9;c.fillStyle=css("--text");c.beginPath();
+        c.arc(X(bx(t.i,t.d,t.p)),Y(t.p[2]),2.5,0,7);c.fill();
+        c.globalAlpha=1;c.textAlign="center";c.fillStyle=css("--dim");
+        c.fillText(name+" "+fmt(t.p[2]),px,py)}
       c.globalAlpha=1;
       if(g.hover){c.strokeStyle=css("--dim");c.setLineDash([3,3]);c.beginPath();c.moveTo(g.hover.px,g.T);c.lineTo(g.hover.px,g.T+g.ph);c.stroke();c.setLineDash([])}},
     hit(mx,my,w,h){const{L,R,T,B}=pad({ymax2}),pw=w-L-R,ph=h-T-B;
@@ -590,7 +602,8 @@ function decodeModel(s){
 function prefillModel(s){
   const items=s.prefill.slice(-30);if(!items.length)return null;
   const ymax=Math.max(...items.map(p=>p.prefill_tok_s)),n=items.length;
-  return{items,ymax,xmin:0,xmax:n,xfmt:x=>x>=0&&x<n&&items[Math.min(n-1,Math.floor(x))]?hms(items[Math.min(n-1,Math.floor(x))].start):"",
+  return{items,ymax,xmin:0,xmax:n,xticks:[0,(n-1)/2,n-1],
+    xfmt:x=>{const p=items[Math.min(n-1,Math.max(0,Math.round(x)))];return p?hms(p.start):""},
     draw(c,X,Y,g){const bw=Math.max(2,g.pw/n*.7);
       items.forEach((p,i)=>{const x=X(i+.5)-bw/2,y=Y(p.prefill_tok_s);
         c.globalAlpha=p.prompt_est?.4:(g.hover&&g.hover.i===i?1:.85);c.fillStyle=css("--prefill");c.fillRect(x,y,bw,g.T+g.ph-y)});c.globalAlpha=1},
@@ -601,7 +614,7 @@ function prefillModel(s){
         (p.cached?", "+fmt(p.cached,0)+" cached":"")+(p.effective_tok_s?"<br>"+fmt(p.effective_tok_s,0)+" tok/s effective (all prompt tokens)":"")+"<br>ttft "+fmt(p.ttft_ms,0)+" ms<br><span style='color:var(--dim)'>"+hms(p.start)+"</span>"}}};
 }
 
-function card(label,val,color){return"<div class='card'"+(color?" style='border-color:"+color+"'":"")+"><b>"+val+"</b><span>"+label+"</span></div>"}
+function card(label,val,color){return"<div class='card'"+(color?" style='color:"+color+"'":"")+"><b>"+val+"</b><span>"+label+"</span></div>"}
 
 const tickerHistory=[],tickerSeen=new Set();let tickerNext=0,tickerRunning=false,tickerStart=null,tickerItem=null,tickerText="";
 function updateTicker(s){
@@ -614,26 +627,12 @@ function updateTicker(s){
   if(incoming.length){tickerHistory.push(...incoming);tickerHistory.splice(0,Math.max(0,tickerHistory.length-3));tickerNext=tickerHistory.length-1}
   if(!tickerRunning&&tickerHistory.length)scrollTicker();
 }
-function flipFrame(from,to,step){
-  let moving=false;
-  const text=Array.from(to,(target,i)=>{
-    if(!/[a-z]/i.test(target)||target.length!==1)return target;
-    const prior=(from[i]||"a").toLowerCase(),start=/^[a-z]$/.test(prior)?prior.charCodeAt(0)-97:0;
-    const end=target.toLowerCase().charCodeAt(0)-97,distance=(end-start+26)%26;
-    if(step>=distance)return target;
-    moving=true;const c=String.fromCharCode(97+(start+step)%26);
-    return target===target.toUpperCase()?c.toUpperCase():c;
-  }).join("");
-  return{text,moving};
-}
 function scrollTicker(){
-  tickerRunning=true;const target=tickerHistory[tickerNext].text,from=tickerText;
+  tickerRunning=true;const target=tickerHistory[tickerNext].text;
   tickerNext=(tickerNext-1+tickerHistory.length)%tickerHistory.length;tickerText=target;
-  if(!tickerItem){tickerItem=document.createElement("span");$("ticker").appendChild(tickerItem)}
-  let step=0;
-  function flip(){const frame=flipFrame(from,target,step++);tickerItem.textContent=frame.text;
-    if(frame.moving)setTimeout(flip,60);else setTimeout(scrollTicker,5000)}
-  flip();
+  if(tickerItem)tickerItem.remove();          // a fresh node restarts the css fade-in
+  tickerItem=document.createElement("span");tickerItem.textContent=target;$("ticker").appendChild(tickerItem);
+  setTimeout(scrollTicker,5000);
 }
 
 function render(s){
@@ -652,10 +651,10 @@ function render(s){
     card("last prefill tok/s",fmt(pf,0),css("--prefill"))+card("median time to first token",ttft==null?"-":fmt(ttft,0)+" ms")+
     card("requests since start",fmt(s.total_requests,0))+card("tokens since start",fmt(s.total_tokens,0))+card("uptime",dur(s.uptime_s));
   const graphs=displayed(s);dchart.draw(decodeModel(graphs),null);pchart.draw(prefillModel(graphs),null);
-  $("dl").innerHTML="<span><i style='background:var(--accent)'></i>finished</span><span><i style='background:var(--live)'></i>live</span><span><i style='height:2px;background:var(--dim)'></i>"+MA+"-sample average</span><span><i style='height:1px;background:var(--dim);opacity:.5'></i>raw rate (dim)</span><span><i style='background:var(--prefill);height:8px;opacity:.55'></i>prefill (right scale)</span>";
+  $("dl").innerHTML="<span><i style='background:var(--accent)'></i>finished</span><span><i style='background:var(--live)'></i>live</span><span><i style='height:2px;background:var(--dim)'></i>"+MA+"-sample average</span><span><i style='height:1px;background:var(--dim);opacity:.5'></i>raw rate</span><span><i style='background:var(--prefill);height:8px;opacity:.55'></i>prefill (right scale)</span>";
   const rows=[];
-  for(const e of s.live)rows.push("<tr class='l'><td>"+esc(hms(e.start))+"</td><td class='m'>"+esc(e.model)+"</td><td>"+fmt(e.prompt_tokens,0)+"</td><td>"+fmt(e.cached,0)+"</td><td>-</td><td>"+fmt(e.ttft_ms,0)+" ms</td><td>"+fmt(e.tokens,0)+"</td><td>"+(lp!=null?fmt(lp):fmt(e.tok_s))+" (live)</td></tr>");
-  for(const e of s.last.slice(0,15))rows.push("<tr><td>"+esc(e.start?hms(e.start):"")+"</td><td class='m' title='"+esc(e.path)+"'>"+esc(e.model||e.path)+"</td><td>"+(e.prompt_tokens!=null?(e.prompt_est?"~":"")+fmt(e.prompt_tokens,0):"-")+"</td><td>"+(e.cached?fmt(e.cached,0):"-")+"</td><td>"+(e.prefill_tok_s!=null?fmt(e.prefill_tok_s,0):(e.prompt_tokens&&e.ttft_ms?"<span style='color:var(--dim)' title='fewer than 128 uncached tokens: the time to first token is overhead, not reading speed'>cache hit</span>":"-"))+(e.effective_tok_s?"<br><span style='color:var(--dim)' title='all prompt tokens / time to first token'>"+fmt(e.effective_tok_s,0)+" eff.</span>":"")+"</td><td>"+(e.ttft_ms?fmt(e.ttft_ms,0)+" ms":"-")+"</td><td>"+fmt(e.tokens,0)+"</td><td>"+fmt(e.tok_s)+"</td></tr>");
+  for(const e of s.live)rows.push("<tr class='l'><td>"+esc(hms(e.start))+"</td><td class='m'>"+esc(e.model)+"</td><td>"+fmt(e.prompt_tokens,0)+"</td><td>"+fmt(e.cached,0)+"</td><td>-</td><td>"+fmt(e.ttft_ms,0)+" ms</td><td>"+fmt(e.tokens,0)+"</td><td><span class=\"now\">"+(lp!=null?fmt(lp):fmt(e.tok_s))+" tok/s</span></td></tr>");
+  for(const e of s.last.slice(0,15))rows.push("<tr><td>"+esc(e.start?hms(e.start):"")+"</td><td class='m' title='"+esc(e.path)+"'>"+esc(e.model||e.path)+"</td><td>"+(e.prompt_tokens!=null?(e.prompt_est?"~":"")+fmt(e.prompt_tokens,0):"-")+"</td><td>"+(e.cached?fmt(e.cached,0):"-")+"</td><td>"+(e.prefill_tok_s!=null?fmt(e.prefill_tok_s,0):(e.prompt_tokens&&e.ttft_ms?"<span style='color:var(--dim)' title='fewer than 128 uncached tokens: the time to first token is overhead, not reading speed'>cache hit</span>":"-"))+(e.effective_tok_s?"<span class='sub2' title='all prompt tokens / time to first token'> \u00b7 "+fmt(e.effective_tok_s,0)+" eff.</span>":"")+"</td><td>"+(e.ttft_ms?fmt(e.ttft_ms,0)+" ms":"-")+"</td><td>"+fmt(e.tokens,0)+"</td><td>"+fmt(e.tok_s)+"</td></tr>");
   $("rows").innerHTML=rows.join("")||"<tr><td colspan='8' style='text-align:center;color:var(--dim)'>no requests yet</td></tr>";
 }
 let busy=false;
@@ -683,9 +682,9 @@ function applyTheme(name){
   theme=name||defTheme;
   link.href="/dashboard.css?theme="+encodeURIComponent(theme);
   try{theme==defTheme?localStorage.removeItem("llmproxy.theme"):localStorage.setItem("llmproxy.theme",theme)}catch(e){}
-  themeSel.value=theme;dchart.redraw();pchart.redraw()}
+  themeSel&&(themeSel.value=theme);dchart.redraw();pchart.redraw()}
 link.onload=()=>{dchart.redraw();pchart.redraw()};
-themeSel.onchange=()=>applyTheme(themeSel.value);
+themeSel&&(themeSel.onchange=()=>applyTheme(themeSel.value));
 try{const asked=new URLSearchParams(location.search).get("theme")||localStorage.getItem("llmproxy.theme");
   if(asked&&asked!=defTheme)applyTheme(asked)}catch(e){}
 mark();$("ver").textContent="page v6";poll();setInterval(poll,1000);
@@ -703,7 +702,9 @@ def page():
     selector = (f'<span class="seg"><select id="theme" title="style sheet in themes/ in the proxy '
                 f'directory, or --css NAME at start">{options}</select></span>'
                 if len(names) > 1 else "")
-    return (PAGE.replace("__UPSTREAM__", esc(re.sub(r"^\w+://", "", UPSTREAM))).replace("__PORT__", str(PORT))
+    # the route is read by humans, so it is escaped for HTML, not percent-encoded
+    route = html.escape(re.sub(r"^\w+://", "", UPSTREAM), quote=False)
+    return (PAGE.replace("__UPSTREAM__", route).replace("__PORT__", str(PORT))
             .replace("__CSS__", esc(CSS or "default")).replace("__THEME__", selector))
 
 
@@ -1066,8 +1067,10 @@ noisy.decode[0].snippets.push([20,"third"],[30,"fourth"]);updateTicker(noisy);
 if(tickerHistory.length!==3||tickerNext!==2)throw new Error("ticker must keep three messages and show the newest next");
 scrollTicker();if(tickerText!=="fourth"||tickerNext!==1)throw new Error("ticker must show newest, then rotate backwards");
 scrollTicker();if(tickerText!=="third")throw new Error("ticker must rotate through its buffer");
-if(flipFrame("gf","id",2).text!=="ih"||!flipFrame("gf","id",2).moving||flipFrame("gf","id",24).text!=="id"||flipFrame("gf","id",24).moving)throw new Error("letters must advance independently and wrap from z to a");
-const hm=decodeModel(DEMO),bar=hm.hit(60,107,420,230),line=hm.hit(128,79,420,230);
+if(!$("ticker").remove)throw new Error("the ticker swaps its whole text node, it must not animate letters");
+const hm=decodeModel(DEMO);
+let bar=null;for(let y=18;y<206;y+=2){const h=hm.hit(60,y,420,230);if(h&&/right scale/.test(h.html)){bar=h;break}}
+const line=hm.hit(128,79,420,230);
 if(!bar||!bar.html.includes("right scale"))throw new Error("prefill bar hover: "+JSON.stringify(bar));
 if(!line||!line.html.includes("left scale"))throw new Error("decode line hover: "+JSON.stringify(line));
 const lin=yscale(900,0,100,true),lg=yscale(5000,0,100,true);
@@ -1075,6 +1078,18 @@ if(lin.log||lg.log!==true)throw new Error("log scale only above "+LOG_ABOVE+" to
 if(lg.ticks.join()!=="1,10,100,1000,10000"||lg.Y(1)!==100||lg.Y(10000)!==0||lg.Y(0)!==100||Math.abs(lg.Y(100)-50)>1e-9)
   throw new Error("log scale geometry: "+lg.ticks+" "+lg.Y(100));
 if(yscale(5000,0,100,false).log)throw new Error("prefill chart stays linear");
+if(yscale(34,0,100,false).ticks.join()!=="0,20,40,60")throw new Error("linear ticks must be round: "+yscale(34,0,100,false).ticks);
+const xt=decodeModel(DEMO).xticks;
+if(xt.length!==3||xt[0]!==0||xt[2]!==1)throw new Error("x labels must name real requests, not guesses: "+xt);
+texts.length=0;dchart.draw(decodeModel(DEMO),null);
+const avg=texts.filter(t=>/^avg (high|low) /.test(t));
+if(avg.length!==2)throw new Error("exactly one high and one low for the moving average: "+avg);
+const wide={...DEMO,live:[],pending:[],last:[{start:1700000000,path:"/v1/chat/completions",model:"m",
+  prompt_tokens:1796,cached:0,prefill_tok_s:2694,ttft_ms:665,tokens:302,tok_s:10,effective_tok_s:1796}]};
+render(wide);
+const row=$("rows").innerHTML;
+if(!/2,694<span class='sub2'[^>]*> . 1,796 eff\\./.test(row))throw new Error("effective rate must stay on one line: "+row);
+if(/<br/.test(row))throw new Error("a request must be one row, not two: "+row);
 """
         with tempfile.NamedTemporaryFile("w", suffix=".js") as f:
             f.write(harness + re.search(r"<script>(.*)</script>", page(), re.S).group(1)
