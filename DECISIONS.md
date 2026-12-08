@@ -9,3 +9,4 @@
 
 - **Default log dir is `~/.local/state/llmproxy`, not `.` (2026-11-25).** As a command on the PATH it is started from anywhere; with `.` the prompt logs (full prompts in the clear) would be scattered over whatever directories it was started in.
 - **A trailing `/v1` on the upstream is tolerated (2026-11-25).** `UPSTREAM + path` turned `http://host/v1` + `/v1/chat/completions` into a 404 on `/v1/v1/...`; a doubled `/v1` is now dropped.
+- **Development host moved to the MiniPC (2026-12-08).** GitHub `main` is the handoff source; use `/home/nico/projects/LLMproxy` on the MiniPC. Keep Nobara's `llmproxy-relaunch.service` masked until deliberately reactivated. Do not copy runtime JSONL logs: they contain full prompts and responses in clear text.

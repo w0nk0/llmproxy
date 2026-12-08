@@ -19,6 +19,18 @@ _Last updated 2026-12-08_
   ticker transitions.
 - Verification on 2026-12-08 passed: `python3 llmproxy.py --selftest`; `python3 -m py_compile llmproxy.py pi-proxy.py`; `git diff --check`.
 
+## Host handoff (2026-12-08)
+
+- GitHub `main` is updated; the MiniPC clone is `/home/nico/projects/LLMproxy`. It was cloned at
+  the published commit, is clean, and passed `python3 llmproxy.py --selftest` plus bytecode compile.
+  The proxy was not started there.
+- Nobara's `llmproxy-relaunch.service` is masked and inactive (`~/.config/systemd/user/llmproxy-relaunch.service`
+  points to `/dev/null`); no proxy process or listener on port 8181 remained at verification.
+  The model server on port 8080 was left running. Nobara source and request logs were retained;
+  runtime logs were not copied to the MiniPC.
+- Before running on the MiniPC, review exposure and log handling: the proxy binds all interfaces
+  and stores full prompts/responses in clear text.
+
 ## Open
 - `pi-proxy.py` points the pi agent through the proxy; `tsp.js` (unrelated leftover) was removed.
 - Public at https://github.com/w0nk0/llmproxy; on the PATH as `llmproxy` (symlink in `~/.local/bin`). Default log dir `~/.local/state/llmproxy`; an upstream ending in `/v1` no longer doubles the path (2026-11-25).
