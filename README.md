@@ -44,6 +44,45 @@ cached as an absolute path.
 
 Then point the client at `http://localhost:<port>` (e.g. `base_url="http://localhost:8787/v1"`).
 
+## Wake on demand
+
+For a model that lives on a PC that is switched off most of the time. Give the proxy the PC's address
+and a command that wakes it:
+
+```bash
+python3 llmproxy.py http://192.168.0.175:8080 8181 \
+  --wake-host 192.168.0.175 --wake-cmd 'bash ~/wake-nobara.sh' --wake-timeout 300
+```
+
+| Flag | Meaning |
+|------|---------|
+| `--wake-host HOST` | the PC the model runs on (IP or name). It is pinged to tell "PC off" from "PC on, model server not up". Required with `--wake-cmd`. |
+| `--wake-cmd COMMAND` | a shell command that wakes the PC; `{host}` in it becomes `HOST` (shell-quoted). Required with `--wake-host`. |
+| `--wake-timeout SECONDS` | how long to wait for the model after waking (default 300: a boot plus loading the model). Optional. |
+
+Before it forwards a request, the proxy asks the upstream's `/health` route:
+
+- **Answers** (any HTTP status below 500, so also a 404 from a server without a health route): the request goes through as usual.
+- **503** (llama.cpp's "loading model"): the PC is on and the model is loading. No wake command; the request waits.
+- **No answer, or another 5xx**: if `HOST` answers ping, no wake command (the PC is up, the model server is not
+  there yet); otherwise `COMMAND` runs once. Then `/health` is polled every 3 s.
+
+The request is held until `/health` answers, then forwarded. If that takes longer than the timeout, the client gets
+`503` with `Retry-After: 30` and an OpenAI-style error body; the next request starts a new attempt. Requests that
+arrive during an attempt share it, so one outage sends one wake command. Progress is printed on stdout
+(`proxy: wake: ...`), including the command's exit code and output.
+
+- Only the wake command's own exit code is ignored: a script that sends the packet and then fails on a later
+  line still counts, because `/health` is what decides whether the model came up.
+- Never wakes the PC: `GET /health` through the proxy (a monitor sees the real state), `OPTIONS`, `HEAD`, and the
+  `%tps` chat commands. Any other request does, including a client that polls `/v1/models`.
+- The wait is not counted in time-to-first-token or the prefill and decode stats.
+- **The model server must start by itself after the PC boots.** The proxy wakes the PC; it does not start the server.
+- `--wake-cmd` is run by a shell, as written on your own command line. Nothing from a request ever reaches it.
+- Like the other parameters, the wake settings are cached for a start without arguments. A start *with* arguments
+  replaces the cache: repeat the wake flags, or the wake is off (the startup line says which). Wake flags alone
+  keep the cached upstream, port and log directory.
+
 ## Dashboard
 
 - `http://localhost:8787/` — a live page (polls once a second, light or dark to match the system):

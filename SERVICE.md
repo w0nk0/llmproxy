@@ -25,6 +25,20 @@ systemctl --user status llmproxy-relaunch
 curl -fsS http://127.0.0.1:8181/v1/models
 ```
 
+To start the model's PC on demand (here: the proxy on the MiniPC, the model on Nobara), add the wake flags and
+point the upstream at that PC. Use absolute paths; the command is run by a shell:
+
+```bash
+systemd-run --user --unit=llmproxy-relaunch \
+  --working-directory="$HOME/projects/LLMproxy" \
+  --property="StandardOutput=append:$HOME/projects/LLMproxy/llmproxy.out" \
+  --property="StandardError=append:$HOME/projects/LLMproxy/llmproxy.out" \
+  /usr/bin/python3 -u llmproxy.py http://192.168.0.175:8080 8181 \
+  --wake-host 192.168.0.175 --wake-cmd "bash $HOME/wake-nobara.sh"
+```
+
+`llmproxy.out` then shows each attempt (`proxy: wake: ...`). Not started on any host yet.
+
 Stop it with:
 
 ```bash

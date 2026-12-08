@@ -19,6 +19,22 @@ _Last updated 2026-12-08_
   ticker transitions.
 - Verification on 2026-12-08 passed: `python3 llmproxy.py --selftest`; `python3 -m py_compile llmproxy.py pi-proxy.py`; `git diff --check`.
 
+## Wake on demand (2026-12-08, built on the MiniPC)
+
+- New flags `--wake-host`, `--wake-cmd`, `--wake-timeout`; see README "Wake on demand" and DECISIONS. Off unless
+  host and command are both given.
+- Tested: selftest (flags, cache, health states, one shared attempt for 4 concurrent requests, timeout path,
+  `/health`/OPTIONS/`%tps` never wake, wake wait not counted as TTFT; 7 mutations of the code were all caught), and a
+  dress rehearsal of the real CLI on the MiniPC with the real `~/wake-nobara.sh` (magic packet to an awake Nobara) and
+  a fake model that came up 8 s after the command: first request held 14 s then answered, second 3.6 ms.
+- **Not tested: a real power-off and Wake-on-LAN of Nobara.** Verified only that the wired NIC `enp11s0` has
+  `Wake-on: g` and that its MAC matches the script. BIOS/UEFI WoL and the sleep state used are unverified.
+- **Blocker for real use: Nobara does not start the model server at boot** (hand-launched `serve/server.py`, no
+  systemd unit, no `@reboot`). After a wake, `/health` would never answer and every request would end in the 503.
+  Linger is on for `nico` there, so a user unit would start at boot; which launch config to use is the user's call.
+- `~/wake-nobara.sh` (and its copy in `~/.local/bin`) exits 127: `ether-wake` is not installed on the MiniPC. The
+  packet is sent first, so it works, and the proxy ignores the exit code; the script should still be cleaned up.
+
 ## Host handoff (2026-12-08)
 
 - GitHub `main` is updated; the MiniPC clone is `/home/nico/projects/LLMproxy`. It was cloned at

@@ -8,6 +8,12 @@ Point any OpenAI-compatible client at http://localhost:PORT. Every request is
 forwarded byte-for-byte (streaming included); the only path not proxied is /
 (the dashboard) and /stats (the same numbers as JSON).
 
+Wake on demand: --wake-host HOST --wake-cmd COMMAND [--wake-timeout SECONDS]   (host and command go together)
+    Before a request is forwarded, the proxy asks the upstream's /health route. If the model server does not
+    answer, it runs COMMAND (a shell command; {host} in it becomes HOST) unless HOST answers ping, then holds
+    the request until /health answers, up to SECONDS (default 300), and answers 503 + Retry-After if it does not.
+    Requests that arrive meanwhile share the one attempt. GET /health itself and OPTIONS never wake the PC.
+
 Speed command: send `%tps` (also `;tps`, `::tps`, `/tps`) as a chat message from any client. The proxy
 answers it itself with the current tok/s stats as an assistant reply; nothing reaches the LLM.
 
@@ -15,6 +21,7 @@ Each completion is appended to logdir/llmproxy-<start time>-<llm port>.jsonl (de
 one JSON line: prompt in, response out, token stats.
 """
 import os, sys, json, re, html, time, socket, urllib.request, urllib.error, urllib.parse, itertools, collections
+import threading, subprocess, shlex, signal, tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # logs hold full prompts: keep them in one private place, not in whatever directory the proxy was started from
@@ -34,30 +41,73 @@ def load_cached():
         return None
 
 
-def save_cached(upstream, port, logdir):
+def load_cached_wake():
+    """Wake settings of the most recent run ({} when it had none, or the cache predates them)."""
+    try:
+        with open(CACHE) as f:
+            w = json.load(f).get("wake")
+        return {str(k): str(v) for k, v in w.items()} if isinstance(w, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def save_cached(upstream, port, logdir, wake=None):
     try:
         os.makedirs(os.path.dirname(CACHE), exist_ok=True)
         with open(CACHE, "w") as f:
-            json.dump({"upstream": upstream, "port": port, "logdir": os.path.abspath(logdir)}, f)
+            json.dump({"upstream": upstream, "port": port, "logdir": os.path.abspath(logdir), "wake": wake or {}}, f)
     except OSError as e:
         print(f"proxy: cannot cache start parameters in {CACHE}: {e}")
 
 
+def take_opt(args, *names):
+    """--name VALUE or --name=VALUE (any of the names): returns (value or None, the rest)."""
+    for i, a in enumerate(args):
+        if a in names and i + 1 < len(args):
+            return args[i + 1], args[:i] + args[i + 2:]
+        for n in names:
+            if a.startswith(n + "="):
+                return a.split("=", 1)[1], args[:i] + args[i + 1:]
+    return None, args
+
+
 def take_css(args):
     """--css NAME (a file in the proxy directory or its themes dir): returns (theme, the rest)."""
-    for i, a in enumerate(args):
-        if a in ("--css", "--theme") and i + 1 < len(args):
-            return args[i + 1].removesuffix(".css"), args[:i] + args[i + 2:]
-        if a.startswith(("--css=", "--theme=")):
-            v = a.split("=", 1)[1]
-            return v.removesuffix(".css"), args[:i] + args[i + 1:]
-    return None, args
+    css, rest = take_opt(args, "--css", "--theme")
+    return (css.removesuffix(".css") if css is not None else None), rest
+
+
+def take_wake(args):
+    """--wake-host, --wake-cmd, --wake-timeout: returns ({the ones given}, the rest)."""
+    found = {}
+    for key in ("host", "cmd", "timeout"):
+        value, args = take_opt(args, "--wake-" + key)
+        if value is not None:
+            found[key] = value
+    return found, args
+
+
+def wake_settings(flags, cached):
+    """The wake settings of this run: the cached ones with the flags on top. Host and command go together."""
+    w = {**cached, **flags}
+    if not w:
+        return {}
+    if not (w.get("host") and w.get("cmd")):
+        raise SystemExit("proxy: --wake-host and --wake-cmd must be given together (and --wake-timeout needs both)")
+    try:
+        if "timeout" in w and not float(w["timeout"]) > 0:
+            raise ValueError
+    except ValueError:
+        raise SystemExit(f"proxy: --wake-timeout must be a number of seconds above 0, not {w['timeout']!r}") from None
+    return w
 
 
 ARGS = sys.argv[1:]
 SELFTEST = ARGS[:1] == ["--selftest"]
 CSS, ARGS = take_css(ARGS)                   # --css dashboard-dark: a css file the dashboard also loads
+WAKE_FLAGS, ARGS = take_wake(ARGS)           # --wake-host/--wake-cmd/--wake-timeout: wake the model's PC on demand
 FROM_CACHE = not ARGS and load_cached()      # started without parameters: reuse the last ones
+WAKE = wake_settings(WAKE_FLAGS, load_cached_wake() if FROM_CACHE else {})
 # missing trailing arguments fall back to the defaults
 UPSTREAM, PORT, LOGDIR = (FROM_CACHE or ARGS + DEFAULTS[len(ARGS):])[:3]
 PORT = int(PORT)
@@ -770,6 +820,124 @@ def completion(text, model, stream):
             + b"data: [DONE]\n\n")
 
 
+DEFAULT_WAKE_TIMEOUT = 300.0     # seconds: a PC boot plus loading the model
+WAKER = None                     # a Waker once --wake-host and --wake-cmd are given
+
+
+def say(msg):
+    print(f"proxy: wake: {msg}", flush=True)
+
+
+class Attempt:
+    """One wake attempt: the requests waiting on it block on `done` and read `ok`."""
+    def __init__(self):
+        self.done, self.ok = threading.Event(), False
+
+
+class Waker:
+    """Starts the PC the model runs on when a request needs it.
+
+    ensure() asks the upstream's /health route. If the model server does not answer, one attempt runs the wake
+    command (unless the PC answers ping) and polls /health until it answers or `timeout` seconds have passed.
+    Requests that arrive during an attempt wait on that same attempt, so one outage sends one wake command."""
+    POLL = 3.0                       # seconds between health checks while waiting
+
+    def __init__(self, host, cmd, timeout=DEFAULT_WAKE_TIMEOUT, health_url=None, poll=None):
+        self.host, self.cmd, self.timeout = host, cmd, float(timeout)
+        base = UPSTREAM[:-3] if UPSTREAM.endswith("/v1") else UPSTREAM
+        self.health_url = health_url or base + "/health"
+        self.poll = poll or self.POLL
+        self.lock = threading.Lock()
+        self.attempt = None          # the Attempt in progress (or the last one)
+
+    def status(self):
+        """'up': the server answers (a 404 or 401 means no health route or a locked one: it is there, and it is
+        not for the proxy to judge the body, a lazy-loading server reports loaded:false with 200 and loads on the
+        next request). 'loading': 503, the server is up and the model is still loading. 'down': no answer, other 5xx."""
+        try:
+            with urllib.request.urlopen(self.health_url, timeout=3):
+                return "up"
+        except urllib.error.HTTPError as e:
+            return "loading" if e.code == 503 else "up" if e.code < 500 else "down"
+        except Exception:
+            return "down"
+
+    def pc_up(self):
+        """Does the PC answer one ping?"""
+        try:
+            return subprocess.run(["ping", "-c", "1", self.host], capture_output=True, timeout=5).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def send_wake(self, timeout):
+        """Run the wake command ({host} in it becomes the shell-quoted host). Returns its exit code, or None when
+        it was still running after `timeout` seconds and was killed. A non-zero exit is not an error here: the
+        packet may well have gone out (a script that sends it and then trips on a later line), the health check decides."""
+        cmd = self.cmd.replace("{host}", shlex.quote(self.host))
+        with tempfile.TemporaryFile() as out:       # a file, not a pipe: a command that leaves a helper running cannot block us
+            p = subprocess.Popen(cmd, shell=True, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                 start_new_session=True)
+            try:
+                p.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                p.wait()
+                say(f"command still running after {timeout:.0f} s: killed")
+                return None
+            out.seek(0)
+            text = out.read().decode(errors="replace").strip()
+        say(f"command exited {p.returncode}" + (f": {text[-300:]}" if text else ""))
+        return p.returncode
+
+    def ensure(self):
+        """True when the model server answers (after waking its PC if need be), False when it did not in time."""
+        if self.status() == "up":
+            return True
+        with self.lock:
+            if self.attempt is None or self.attempt.done.is_set():
+                self.attempt = Attempt()
+                threading.Thread(target=self._run, args=(self.attempt,), daemon=True).start()
+            a = self.attempt
+        a.done.wait(self.timeout + 30)
+        return a.ok
+
+    def _run(self, a):
+        try:
+            a.ok = self._wake_and_wait()
+        except Exception as e:           # whatever happens, the requests waiting on this attempt must be released
+            say(f"attempt failed: {e!r}")
+        finally:
+            a.done.set()
+
+    def _wake_and_wait(self):
+        t0 = time.time()
+        deadline = t0 + self.timeout
+        state = self.status()
+        if state == "loading":
+            say(f"{self.health_url} says 503: the model is loading, waiting")
+        elif state == "down":
+            if self.pc_up():
+                say(f"{self.host} answers ping but {self.health_url} does not: no wake command, waiting for the model server")
+            else:
+                say(f"{self.health_url} does not answer and {self.host} does not answer ping: running the wake command")
+                self.send_wake(max(deadline - time.time(), 0.1))
+        last = state
+        while state != "up":
+            if state != last:
+                say(f"model server {state} after {time.time() - t0:.0f} s")
+                last = state
+            if time.time() >= deadline:
+                say(f"{self.health_url} still not answering after {self.timeout:.0f} s: giving up")
+                return False
+            time.sleep(min(self.poll, max(deadline - time.time(), 0)))
+            state = self.status()
+        say(f"{self.health_url} answers after {time.time() - t0:.0f} s")
+        return True
+
+
 class DualStackServer(ThreadingHTTPServer):
     """Listen on every interface, IPv4 and IPv6 (one dual-stack socket on ::)."""
     address_family = socket.AF_INET6
@@ -826,6 +994,18 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             return self.wfile.write(data)
+
+        # model not there? wake its PC and hold the request (before t0: the wait is not time to first token)
+        if WAKER and self.command not in ("OPTIONS", "HEAD") and route != "/health" and not WAKER.ensure():
+            msg = json.dumps({"error": {"type": "model_unavailable", "message":
+                              f"{UPSTREAM} did not answer /health within {WAKER.timeout:.0f} s of the wake attempt; "
+                              f"try again shortly"}}).encode()
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Retry-After", "30")
+            self.send_header("Content-Length", str(len(msg)))
+            self.end_headers()
+            return self.wfile.write(msg)
 
         headers = {k: v for k, v in self.headers.items() if k.lower() not in DROP}
         req = urllib.request.Request(upstream_url(self.path), body or None, headers, method=self.command)
@@ -942,6 +1122,205 @@ def upstream_url(path):
     if UPSTREAM.endswith("/v1") and (path == "/v1" or path.startswith("/v1/")):
         return UPSTREAM[:-3] + path
     return UPSTREAM + path
+
+
+def selftest_wake():
+    """Wake on demand: flags, the cached settings, health states, one shared attempt, the wake command, and the proxy end to end."""
+    global CACHE, UPSTREAM, WAKER, LOGFILE
+    import tempfile
+    # flags: both spellings, a missing value is left alone, explicit flags win over the cached ones
+    assert take_opt(["a", "--wake-host", "h", "b"], "--wake-host") == ("h", ["a", "b"])
+    assert take_opt(["--wake-host=h", "b"], "--wake-host") == ("h", ["b"])
+    assert take_opt(["a", "--wake-host"], "--wake-host") == (None, ["a", "--wake-host"])
+    assert take_css(["--css", "x.css", "u"]) == ("x", ["u"]) and take_css(["u"]) == (None, ["u"])
+    assert take_wake(["u", "--wake-host", "1.2.3.4", "--wake-cmd=wake-it", "--wake-timeout", "90", "8181"]) == (
+        {"host": "1.2.3.4", "cmd": "wake-it", "timeout": "90"}, ["u", "8181"])
+    both = {"host": "h", "cmd": "c"}
+    assert wake_settings({}, {}) == {} and wake_settings(both, {}) == both and wake_settings({}, both) == both
+    assert wake_settings({"timeout": "90"}, both) == both | {"timeout": "90"}
+    assert wake_settings({"host": "h2"}, both) == {"host": "h2", "cmd": "c"}
+    for bad in ({"host": "h"}, {"cmd": "c"}, {"timeout": "90"}, both | {"timeout": "soon"}, both | {"timeout": "0"}):
+        try:
+            wake_settings(bad, {})
+        except SystemExit as e:
+            assert "wake" in str(e), e
+        else:
+            raise AssertionError(f"accepted {bad}")
+
+    saved = CACHE, UPSTREAM, WAKER, LOGFILE
+    with tempfile.TemporaryDirectory() as tmp:
+        CACHE = os.path.join(tmp, "c", "last.json")       # never touch the real cache or the real prompt log
+        LOGFILE = os.path.join(tmp, "log.jsonl")
+        save_cached("http://u:1", "8181", tmp, both | {"timeout": "90"})
+        assert load_cached() == ["http://u:1", "8181", os.path.abspath(tmp)]
+        assert load_cached_wake() == both | {"timeout": "90"}
+        save_cached("http://u:1", "8181", tmp)
+        assert load_cached_wake() == {}
+        with open(CACHE, "w") as f:                          # a cache written before the wake flags existed
+            json.dump({"upstream": "u", "port": 1, "logdir": "l"}, f)
+        assert load_cached() == ["u", "1", "l"] and load_cached_wake() == {}
+
+        class Fake:
+            """A stand-in model server: /health answers with the status code in `health`, completions with a fixed reply."""
+            def __init__(self, port=0, health=200):
+                self.health, outer = health, self
+
+                class Hd(BaseHTTPRequestHandler):
+                    def log_message(self, *a):
+                        pass
+
+                    def reply(self, code, body):
+                        self.send_response(code)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                    def do_GET(self):
+                        self.reply(outer.health, b'{"status":"ok"}')
+
+                    def do_POST(self):
+                        self.rfile.read(int(self.headers.get("content-length") or 0))
+                        self.reply(200, json.dumps({"choices": [{"message": {"content": "hello"}}],
+                                                    "usage": {"prompt_tokens": 3, "completion_tokens": 1}}).encode())
+                self.srv = ThreadingHTTPServer(("127.0.0.1", port), Hd)
+                self.port = self.srv.server_address[1]
+                threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+            def stop(self):
+                self.srv.shutdown()
+                self.srv.server_close()
+
+        servers = []
+
+        def start(health=200):
+            servers.append(Fake(PORT_, health))
+            return servers[-1]
+
+        def stop_all():
+            while servers:
+                servers.pop().stop()
+
+        def later(delay, fn):
+            t = threading.Timer(delay, fn)
+            t.daemon = True
+            t.start()
+
+        probe = Fake()
+        PORT_ = probe.port
+        probe.stop()
+        url = f"http://127.0.0.1:{PORT_}/health"
+
+        class Test(Waker):
+            """Counts wake commands instead of running one; on_wake plays the PC booting."""
+            def __init__(self, *a, pc=False, on_wake=None, **k):
+                super().__init__(*a, **k)
+                self.wakes, self.pc, self.on_wake = 0, pc, on_wake
+
+            def pc_up(self):
+                return self.pc
+
+            def send_wake(self, timeout):
+                self.wakes += 1
+                if self.on_wake:
+                    self.on_wake()
+                return 0
+
+        # health states: an answer is "up" (404/401 = no health route or a locked one), 503 = loading, the rest or silence = down
+        w = Waker("127.0.0.1", "true", 5, url)
+        assert w.status() == "down"                          # nothing listens yet: connection refused
+        s = start()
+        for code, want in ((200, "up"), (404, "up"), (401, "up"), (503, "loading"), (500, "down"), (502, "down")):
+            s.health = code
+            assert w.status() == want, (code, w.status())
+        s.health = 200
+        w = Test("127.0.0.1", "unused", 5, url, poll=0.05)
+        assert w.ensure() and w.wakes == 0                   # healthy: no wake, no waiting
+        stop_all()
+        assert w.health_url == url and Waker("h", "c", 5, None).health_url.endswith("/health")
+
+        # the wake command: {host} is shell-quoted, the exit code is reported (not raised), a hung command is killed
+        out = os.path.join(tmp, "woke.txt")
+        w = Waker("my pc", f"echo {{host}} >> '{out}'; echo oops >&2; exit 7", 5, url)
+        assert w.send_wake(10) == 7 and open(out).read() == "my pc\n"
+        t0 = time.time()
+        assert Waker("h", "sleep 30", 5, url).send_wake(0.3) is None and time.time() - t0 < 5
+
+        # PC off, server down: one wake command, then the request is let through once /health answers
+        w = Test("127.0.0.1", "unused", 10, url, poll=0.05, on_wake=lambda: later(0.3, start))
+        t0 = time.time()
+        assert w.ensure() and w.wakes == 1 and time.time() - t0 > 0.25, (w.wakes, time.time() - t0)
+        stop_all()
+        # four requests at once share the one attempt
+        w = Test("127.0.0.1", "unused", 10, url, poll=0.05, on_wake=lambda: later(0.3, start))
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(w.ensure())) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(15)
+        assert results == [True] * 4 and w.wakes == 1, (results, w.wakes)
+        stop_all()
+        # the PC answers ping but the model server is down: no wake command, just wait for the server
+        later(0.3, start)
+        w = Test("127.0.0.1", "unused", 10, url, poll=0.05, pc=True)
+        assert w.ensure() and w.wakes == 0
+        stop_all()
+        # 503 = the model is loading, so the PC is on: no wake command even if ping gets no answer
+        s = start(503)
+        later(0.3, lambda: setattr(s, "health", 200))
+        w = Test("127.0.0.1", "unused", 10, url, poll=0.05)
+        assert w.ensure() and w.wakes == 0
+        stop_all()
+        # it never comes up: False after the timeout, and a later request makes a fresh attempt
+        w = Test("127.0.0.1", "unused", 0.5, url, poll=0.05)
+        t0 = time.time()
+        assert not w.ensure() and w.wakes == 1 and time.time() - t0 < 5
+        assert not w.ensure() and w.wakes == 2
+
+        # end to end through the real handler
+        class Q(H):
+            def log_message(self, *a):
+                pass
+        UPSTREAM = f"http://127.0.0.1:{PORT_}"
+        front = ThreadingHTTPServer(("127.0.0.1", 0), Q)
+        threading.Thread(target=front.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{front.server_address[1]}"
+
+        def call(method, path, body=None):
+            req = urllib.request.Request(base + path, body, {"Content-Type": "application/json"}, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    return r.status, r.read(), r.headers
+            except urllib.error.HTTPError as e:
+                return e.code, e.read(), e.headers
+        chat = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode()
+        try:
+            WAKER = Test("127.0.0.1", "unused", 10, url, poll=0.05, on_wake=lambda: later(0.3, start))
+            n = TOTAL["requests"]
+            code, data, _ = call("POST", "/v1/chat/completions", chat)       # the model is down: woken, then answered
+            assert code == 200 and b"hello" in data and WAKER.wakes == 1, (code, data, WAKER.wakes)
+            assert TOTAL["requests"] == n + 1 and list(LOG)[-1]["secs"] < 0.2, list(LOG)[-1]   # the wake is not decode time
+            code, data, _ = call("POST", "/v1/chat/completions", chat)       # now up: no second wake
+            assert code == 200 and WAKER.wakes == 1
+            stop_all()
+            WAKER = Test("127.0.0.1", "unused", 0.5, url, poll=0.05)
+            code, data, hdr = call("POST", "/v1/chat/completions", chat)     # it does not come up: a 503 to retry
+            err = json.loads(data)["error"]
+            assert code == 503 and hdr["Retry-After"] and err["type"] == "model_unavailable", (code, data)
+            n_wakes = WAKER.wakes
+            assert call("GET", "/health")[0] == 502                          # /health shows the truth, it never wakes
+            assert call("OPTIONS", "/v1/chat/completions")[0] == 502         # nor does a preflight
+            tps = json.dumps({"messages": [{"role": "user", "content": "/tps"}]}).encode()
+            assert call("POST", "/v1/chat/completions", tps)[0] == 200       # answered here, never sent upstream
+            assert WAKER.wakes == n_wakes, (WAKER.wakes, n_wakes)
+            WAKER = None                                                     # without the flags nothing changes
+            assert call("POST", "/v1/chat/completions", chat)[0] == 502
+        finally:
+            front.shutdown()
+            front.server_close()
+            stop_all()
+            CACHE, UPSTREAM, WAKER, LOGFILE = saved
 
 
 def selftest():
@@ -1118,15 +1497,22 @@ if(/<br/.test(row))throw new Error("a request must be one row, not two: "+row);
     UPSTREAM = "http://h:1"
     assert upstream_url("/v1/models") == "http://h:1/v1/models"
     UPSTREAM = saved
+    selftest_wake()
     print("selftest ok")
 
 
 if __name__ == "__main__":
     if SELFTEST:
         raise SystemExit(selftest())
-    save_cached(UPSTREAM, PORT, LOGDIR)
+    save_cached(UPSTREAM, PORT, LOGDIR, WAKE)
     if FROM_CACHE:
         print(f"proxy: no parameters given, reusing the last ones from {CACHE}")
+    if WAKE:
+        WAKER = Waker(WAKE["host"], WAKE["cmd"], WAKE.get("timeout", DEFAULT_WAKE_TIMEOUT))
+        print(f"proxy: wake on demand: if {WAKER.health_url} does not answer, run {WAKE['cmd']!r} for {WAKE['host']} "
+              f"and wait up to {WAKER.timeout:.0f} s")
+    else:
+        print("proxy: wake on demand: off (needs --wake-host and --wake-cmd)")
     print(f"proxy on :{PORT} -> {UPSTREAM}, dashboard http://localhost:{PORT}/, "
           f"log {LOGFILE}")
     try:
