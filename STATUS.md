@@ -1,6 +1,59 @@
 # Status
 
-_Last updated 2026-12-08_
+_Last updated 2026-12-09 (end of the session that built wake-on-demand; dev work stopped there by the user)_
+
+## Where things stand (read this first)
+
+**Code, at `911c616` on GitHub `main`, the Mac clone and the MiniPC checkout (`/home/nico/projects/LLMproxy`):**
+- Wake on demand is built and tested: `--wake-host`, `--wake-cmd`, `--wake-timeout` (default 60 s). On every request the
+  proxy checks the model's `/health`; if the model is not served it starts the wake command in the background and
+  answers 503 + `Retry-After: 15` at once, never holding the request. Details: README "Wake on demand", DECISIONS.md.
+- `wake-and-serve.sh CONFIG [HOST]` is the wake command: magic packet, wait for ssh, run the serve command on the PC.
+  Everything about the PC (HOST, MAC, SSH_USER, SSH_WAIT, SERVE_CMD, SERVE_ARGS) is in a config file, format in
+  `wake.conf.example`. The real one is `~/.config/llmproxy/nobara.conf` on the MiniPC (outside the repo; copy in the
+  MiniPC's `~/SETUP/llmproxy-wake/nobara.conf`).
+- Tests: `python3 llmproxy.py --selftest` (12 consecutive runs ok) and `bash test_wake_and_serve.sh` (27 checks, fake
+  ssh/wakeonlan, no network). Mutation checks: 11 on the proxy and 11 on the script, all caught.
+- On Nobara, `strata-launch run-default` (the serve command) is idempotent and tested (`~/Strata/launch`, commits
+  `80cb5e8`, `b66e11b`, `a4015e8`).
+
+**Running right now (not started by this work):**
+- MiniPC: a proxy, pid 3837261 since 2026-12-09 11:28, `./llmproxy.py http://nobara-pc.local:8080 8181`, **no wake
+  flags, old code**. Wake does nothing until it is restarted with the flags (command below). A Tailscale client
+  (100.100.4.4) was using it; not restarted without the owner's say-so.
+- Nobara: its own old proxy on :8181 (pid 724883, started 10:16 by `strata-launch`; the masked
+  `llmproxy-relaunch.service` does not stop that path) and the model server on :8080 (pid 737230, 15 GB VRAM).
+
+**Not done / not verified:**
+1. No full-chain run: proxy with wake flags, Nobara's model stopped, request, 503, model loaded by `run-default`, retry 200.
+   The branch of `run-default` that really starts a model was tested with a fake only.
+2. No real power-off and Wake-on-LAN test. Only seen: NIC `enp11s0` reports `Wake-on: g`, MAC in the config matches;
+   BIOS/UEFI WoL and the power state are unverified.
+3. Clients (Hermes, other agents) need a retry policy that lasts minutes: a cold start is longer than the 60 s attempt
+   and longer than two quick retries. An optional `--wake-hold SECONDS` is the alternative, not built.
+4. Nobara's `~/SETUP` was not updated for this work (needs the user's go-ahead; an earlier attempt timed out on approval):
+   `Strata-Launch.md` (idempotent `run-default`), `LLMproxy.md` (exists, still describes the ping-gate gap and 300 s),
+   `Pi-Harness.md` pointer, `reinstall/strata-launch.sh` test line, `./index.sh`, commit. The prepared edit script is
+   `~/.hermes/cache/scratch/setup-docs/nobara/apply.py` on the Mac.
+5. The MiniPC has no GitHub credentials; pushes go through the Mac checkout (pull from `ssh://nico@minipc/...`, push).
+   Editing over the Mac's SMB mount strips the executable bit: check `git diff --summary`.
+6. `wake-nobara.sh` (the user's own script) still hard-codes the MAC and exits 127 (`ether-wake` missing); the proxy no
+   longer uses it.
+7. Clients that poll `/v1/models` will keep starting the model after an idle unload.
+8. A future idle unload must stop the server process. A server that stays up with `loaded:false` answers `/health` 200,
+   counts as up, and loads inside the next request with no 503.
+
+**To start the proxy with wake on the MiniPC (it is not running that way yet):**
+```
+cd ~/projects/LLMproxy && python3 -u llmproxy.py http://192.168.0.175:8080 8181 --wake-host 192.168.0.175 \
+  --wake-cmd "bash $HOME/projects/LLMproxy/wake-and-serve.sh $HOME/.config/llmproxy/nobara.conf {host}"
+```
+The upstream port must match `--port` in `SERVE_ARGS`. As a service: SERVICE.md.
+
+**Next, in order:** restart the MiniPC proxy with the flags; full-chain test with the model stopped (user's call, it
+interrupts Nobara's :8080/:8181 users); set client retry policies; real power-off test; Nobara `~/SETUP` edits.
+
+The rest of this file is the dated log, newest items first within each topic.
 
 - `llmproxy.py`: a single-file logging proxy for an OpenAI-compatible LLM server, with token-speed
   stats (`/stats`), a live dashboard (`/`) and chat commands (`/tps`, `%tps_all`, ...).
