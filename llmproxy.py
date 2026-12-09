@@ -345,6 +345,7 @@ def snapshot(window=MIN_WINDOW):
         "avg_tok_s": round(tok / sec, 1) if sec else 0.0,
         "window": window,
         "uptime_s": round(now - TOTAL["since"]),
+        "served": SERVED,
         "started_at": TOTAL["since"],
         "total_requests": TOTAL["requests"],
         "total_tokens": TOTAL["tokens"],
@@ -396,6 +397,7 @@ border:1px solid var(--line);background:var(--panel);font-size:12px;color:var(--
 .dot{width:7px;height:7px;border-radius:50%;background:var(--faint)}
 .chip.gen .dot{background:var(--live);animation:p 1s infinite}.chip.pre .dot{background:var(--prefill);animation:p .7s infinite}
 .chip.err{border-color:var(--bad);color:var(--bad)}.chip.err .dot{background:var(--bad)}
+.chip.up .dot{background:var(--live)}#mtext{max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @keyframes p{50%{opacity:.25}}
 .spacer{flex:1}
 .seg{display:inline-flex;border:1px solid var(--line);border-radius:7px;overflow:hidden;background:var(--panel)}
@@ -463,6 +465,7 @@ footer a{color:var(--dim);text-decoration:underline}
 <header>
  <h1>llmproxy</h1><span class="route">:__PORT__ &rarr; <b>__UPSTREAM__</b></span>
  <span class="chip" id="status"><span class="dot"></span><span id="stext">connecting</span></span>
+ <span class="chip" id="served" title="what the upstream's /v1/models lists, checked every 15 s"><span class="dot"></span><span id="mtext">model: ?</span></span>
  <span class="spacer"></span>
  <span class="sub">decode window</span>
  <span class="seg" id="win"><button data-w="10">10 tok</button><button data-w="25">25 tok</button><button data-w="50">50 tok</button></span>
@@ -696,6 +699,12 @@ function render(s){
   if(pend&&!live){chip.classList.add("pre");$("stext").textContent="prefill "+fmt(pend.elapsed_s,1)+" s"+(pend.prompt_guess?" (~"+fmt(pend.prompt_guess,0)+" tok)":"")}
   else if(live){chip.classList.add("gen");$("stext").textContent="generating, "+fmt(live.tokens,0)+" tok"}
   else $("stext").textContent="idle";
+  const sv=s.served||{},mc=$("served");mc.className="chip";
+  const ids=(sv.models||[]).map(m=>m.id+(m.status&&m.status!=="loaded"?" ("+m.status+")":""));
+  if(sv.state==="up"){mc.classList.add("up");$("mtext").textContent="serving "+ids[0]+(ids.length>1?" (+"+(ids.length-1)+")":"")}
+  else if(sv.state==="down"){mc.classList.add("err");$("mtext").textContent="upstream down, no model"}
+  else $("mtext").textContent=sv.state==="none"?"upstream up, no model listed":"model: ?";
+  mc.title=sv.checked?"upstream /v1/models, checked "+hms(sv.checked):"not checked yet";
   const big=$("big");
   if(live){big.textContent=fmt(lp!=null?lp:live.tok_s);big.className="big live";$("bigl").textContent="tok/s now (last "+s.window+"+ tokens)"}
   else{big.textContent=fmt(s.avg_tok_s);big.className="big";$("bigl").textContent="tok/s, average of last "+s.requests+" requests"}
@@ -1124,6 +1133,37 @@ def upstream_url(path):
     return UPSTREAM + path
 
 
+SERVED = {"state": "unknown", "models": [], "checked": 0.0}   # what the upstream serves, filled by watch_served()
+SERVED_EVERY = 15                                               # seconds between two looks
+
+
+def served_models(data):
+    """The model ids (and llama.cpp/strata 'loaded' status when given) in a /v1/models answer."""
+    out = []
+    for m in (data or {}).get("data") or []:
+        if isinstance(m, dict) and m.get("id"):
+            st = m.get("status")
+            st = st.get("value") if isinstance(st, dict) else st
+            out.append({"id": str(m["id"]), "status": st if isinstance(st, str) else None})
+    return out
+
+
+def check_served(timeout=3.0):
+    """Ask the upstream directly (not through the proxy, so it never wakes anything) which models it serves."""
+    try:
+        with urllib.request.urlopen(upstream_url("/v1/models"), timeout=timeout) as r:
+            models = served_models(json.loads(r.read() or b"{}"))
+        SERVED.update(state="up" if models else "none", models=models, checked=time.time())
+    except Exception:
+        SERVED.update(state="down", models=[], checked=time.time())
+
+
+def watch_served():
+    while True:
+        check_served()
+        time.sleep(SERVED_EVERY)
+
+
 def selftest_wake():
     """Wake on demand: flags, the cached settings, health states, one shared attempt, the wake command, and the proxy end to end."""
     global CACHE, UPSTREAM, WAKER, LOGFILE
@@ -1449,6 +1489,7 @@ const stubels={};globalThis.document={documentElement:{},getElementById:id=>stub
                 querySelectorAll:()=>[],createElement:()=>stubel(),addEventListener(){}};
 """
         demo = {"requests": 2, "tokens": 300, "avg_tok_s": 30.0, "window": 10, "uptime_s": 100,
+                "served": {"state": "up", "checked": 1700000000, "models": [{"id": "qwen-x", "status": "loaded"}]},
                 "total_requests": 2, "total_tokens": 300, "peak_request_tok_s": 40.0, "peak_rolling_tok_s": 600.0,
                 "pending": [], "live": [], "last": [],
                 "decode": [{"id": 1, "live": False, "start": 1700000000, "model": "m", "tokens": 20,
@@ -1467,6 +1508,8 @@ $("splitter").onpointerdown({pointerId:1,preventDefault(){}});
 $("splitter").onpointermove({pointerId:1,clientX:252});
 if(Math.abs(split-60)>0.01)throw new Error("drag resize failed");
 const sample=DEMO;
+render(sample);if($("mtext").textContent!=="serving qwen-x")throw new Error("served model chip: "+$("mtext").textContent);
+render({...sample,served:{state:"down",models:[],checked:0}});if(!/down/.test($("mtext").textContent))throw new Error("down chip");
 render(sample);$("clear").onclick();
 let filtered=displayed(sample);
 if(filtered.decode.length||filtered.prefill.length||filtered.last!==sample.last||filtered.live!==sample.live||filtered.total_requests!==sample.total_requests)throw new Error("clear must only hide graphs");
@@ -1539,6 +1582,13 @@ if(/<br/.test(row))throw new Error("a request must be one row, not two: "+row);
     UPSTREAM = "http://h:1"
     assert upstream_url("/v1/models") == "http://h:1/v1/models"
     UPSTREAM = saved
+    assert served_models({"data": [{"id": "q", "status": {"value": "loaded"}}, {"id": "r"}, {"x": 1}]}) == \
+        [{"id": "q", "status": "loaded"}, {"id": "r", "status": None}]
+    assert served_models(None) == [] and served_models({"data": None}) == []
+    UPSTREAM = "http://127.0.0.1:9"                     # nothing listens on the discard port: down
+    check_served(1.0)
+    assert SERVED["state"] == "down" and SERVED["models"] == [] and snapshot()["served"]["state"] == "down"
+    UPSTREAM = saved
     selftest_wake()
     print("selftest ok")
 
@@ -1557,6 +1607,7 @@ if __name__ == "__main__":
         print("proxy: wake on demand: off (needs --wake-host and --wake-cmd)")
     print(f"proxy on :{PORT} -> {UPSTREAM}, dashboard http://localhost:{PORT}/, "
           f"log {LOGFILE}")
+    threading.Thread(target=watch_served, daemon=True).start()
     try:
         srv = DualStackServer(("::", PORT), H)
     except OSError:                       # no IPv6 on this host: plain IPv4 on all interfaces
