@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# wake-and-serve.sh [--dry-run] CONFIG [HOST]
+# wake-and-serve.sh [--dry-run] CONFIG [HOST [IDLE_MINUTES]]
 #
 # The command for llmproxy's --wake-cmd: wake the PC that serves the model, wait until it accepts ssh, then run the
 # "serve the model" command on it. Which PC, how to wake it and what to run there is all in CONFIG (see
@@ -9,7 +9,8 @@
 #
 # It is run whenever the model is not answering, so every step must be safe to repeat: a magic packet to a running PC
 # does nothing, and the serve command must leave a model that is already running alone (strata-launch run-default does).
-# HOST on the command line (llmproxy passes {host}) overrides HOST in the config.
+# HOST on the command line (llmproxy passes {host}) overrides HOST in the config. IDLE_MINUTES (llmproxy passes
+# {idle_minutes}; default 30) replaces {idle_minutes} in SERVE_ARGS, e.g. SERVE_ARGS=--no-ask --idle-minutes {idle_minutes}
 # Exit status: that of the serve command; 1 when ssh never answered; 2 for a bad config or usage.
 set -uo pipefail
 
@@ -38,6 +39,9 @@ while IFS= read -r line || [ -n "$line" ]; do
 done < "$conf"
 
 [ -n "${2:-}" ] && HOST=$2
+IDLE=${3:-30}
+case $IDLE in ''|*[!0-9]*) die "IDLE_MINUTES must be a whole number of minutes, got: $IDLE" ;; esac
+SERVE_ARGS=${SERVE_ARGS//\{idle_minutes\}/$IDLE}
 [ -n "$HOST" ] || die "$conf: HOST is not set"
 [ -n "$SERVE_CMD" ] || die "$conf: SERVE_CMD is not set (the command that serves the model on $HOST)"
 case $SSH_WAIT in ''|*[!0-9]*) die "$conf: SSH_WAIT must be a number of seconds, got: $SSH_WAIT" ;; esac

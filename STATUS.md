@@ -4,8 +4,8 @@ _Last updated 2026-12-09 (end of the session that built wake-on-demand; dev work
 
 ## Where things stand (read this first)
 
-**2026-12-09 (later): `--ensure-served` + model alias built on the MiniPC, committed, not pushed, service NOT restarted.**
-`--ensure-served [--config FILE]` reads WAKE_HOST/WAKE_CMD/WAKE_TIMEOUT/MODEL_ALIAS from the config file (example:
+**2026-12-09 (later): `--serve-default` + model alias built on the MiniPC, committed, not pushed, service NOT restarted.**
+`--serve-default [--config FILE]` reads WAKE_HOST/WAKE_CMD/WAKE_TIMEOUT/MODEL_ALIAS from the config file (example:
 `llmproxy.conf.example`), turns on wake on demand and rewrites model `default` to the served id (+ lists it in
 `/v1/models`). `python3 llmproxy.py --selftest` ok (new `selftest_ensure`; two mutations caught). Not done: live test
 against the real model, create the real `~/.config/llmproxy/llmproxy.conf`, switch the service unit from the old flags

@@ -21,4 +21,6 @@ SSH_WAIT=60
 # leave a model that is already running alone and wait for one that is still loading (strata-launch run-default does).
 # The port and bind address here must be the ones llmproxy's upstream URL points to.
 SERVE_CMD=strata-launch run-default
-SERVE_ARGS=--port 8080 --host 0.0.0.0 --no-ask
+SERVE_ARGS=--port 8080 --host 0.0.0.0 --no-ask --idle-minutes {idle_minutes}
+# {idle_minutes} is the third argument of this script (llmproxy passes its IDLE_MINUTES, default 30): the model is
+# unloaded from the GPU after that many idle minutes. Leave the flag out to never unload.

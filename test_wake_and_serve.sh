@@ -43,6 +43,15 @@ check "runs command + params on user@host" 'grep -q "^ssh .* me@pc.example serve
 check "packet before the serve command" '[ "$(grep -n "^wakeonlan" "$LOG" | cut -d: -f1)" -lt "$(grep -n "^ssh" "$LOG" | cut -d: -f1)" ]'
 check "exit 0"                          '[ $rc = 0 ]'
 
+# 1b. {idle_minutes} in SERVE_ARGS: the third argument, 30 when absent, a number only
+conf "${FULL[@]:0:6}" 'SERVE_CMD=serve-it' 'SERVE_ARGS=--no-ask --idle-minutes {idle_minutes}'
+run "$T/c.conf" pc.example 7
+check "idle minutes substituted"        'grep -q "serve-it --no-ask --idle-minutes 7$" "$LOG"'
+run "$T/c.conf" pc.example
+check "idle minutes default to 30"      'grep -q "serve-it --no-ask --idle-minutes 30$" "$LOG"'
+run "$T/c.conf" pc.example soon
+check "junk idle minutes refused"       '[ $rc = 2 ] && ! grep -q "^ssh" "$LOG"'
+
 # 2. the serve command's exit status is the script's
 SERVE_EXIT=3 run "$T/c.conf"
 check "serve exit status passed on"     '[ $rc = 3 ]'

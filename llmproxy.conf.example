@@ -1,10 +1,14 @@
-# llmproxy config for --ensure-served. Copy to ~/.config/llmproxy/llmproxy.conf (or give --config FILE).
+# llmproxy config for --serve-default. Copy to ~/.config/llmproxy/llmproxy.conf (or give --config FILE).
 # KEY=VALUE, one per line; # starts a comment.
 
 # The PC that serves the model, and the command that wakes it and makes sure the model is running there.
 # {host} in the command becomes WAKE_HOST. The command must be safe to repeat (wake-and-serve.sh is).
 WAKE_HOST=192.168.0.175
-WAKE_CMD=bash /home/nico/projects/LLMproxy/wake-and-serve.sh /home/nico/.config/llmproxy/nobara.conf {host}
+WAKE_CMD=bash /home/nico/projects/LLMproxy/wake-and-serve.sh /home/nico/.config/llmproxy/nobara.conf {host} {idle_minutes}
+
+# Minutes without a request before the model is unloaded from the GPU (default 30, 0 = never). {idle_minutes} in
+# WAKE_CMD becomes this; wake-and-serve.sh puts it into SERVE_ARGS as strata-launch's --idle-minutes.
+#IDLE_MINUTES=30
 
 # Seconds one start attempt lasts before the next request may start another (default 60).
 #WAKE_TIMEOUT=60

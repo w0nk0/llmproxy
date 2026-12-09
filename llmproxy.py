@@ -8,11 +8,14 @@ Point any OpenAI-compatible client at http://localhost:PORT. Every request is
 forwarded byte-for-byte (streaming included); the only path not proxied is /
 (the dashboard) and /stats (the same numbers as JSON).
 
-Ensure the model is served: --ensure-served [--config FILE]
+Ensure the model is served: --serve-default [--config FILE]
     Everything about the model's PC is in a config file (default ~/.config/llmproxy/llmproxy.conf), KEY=VALUE lines:
         WAKE_HOST=192.168.0.175      the PC that serves the model (required)
-        WAKE_CMD=bash /path/wake-and-serve.sh /path/nobara.conf {host}     (required; {host} becomes WAKE_HOST)
+        WAKE_CMD=bash /path/wake-and-serve.sh /path/nobara.conf {host}     (required; {host} becomes WAKE_HOST, {idle_minutes} IDLE_MINUTES)
         WAKE_TIMEOUT=60              seconds one start attempt lasts (optional)
+        IDLE_MINUTES=30              minutes without a request before the model is unloaded from the GPU (default 30,
+                                     0 = never); {idle_minutes} in WAKE_CMD becomes this, so the model the proxy
+                                     starts does not hold the GPU memory for good
         MODEL_ALIAS=default          the model id clients may use whatever the server calls its model (optional;
                                      "default" when absent, empty switches the alias off)
     With the flag, the proxy (1) starts the model on demand (below) and (2) rewrites "model": "<alias>" in every
@@ -20,7 +23,7 @@ Ensure the model is served: --ensure-served [--config FILE]
     configured once: base URL = this proxy, model = default.
     (--wake-host/--wake-cmd/--wake-timeout still work as before, without the alias; prefer the config file.)
 
-Wake on demand (what --ensure-served does with WAKE_HOST/WAKE_CMD/WAKE_TIMEOUT):
+Wake on demand (what --serve-default does with WAKE_HOST/WAKE_CMD/WAKE_TIMEOUT):
     Before EVERY request is forwarded, the proxy asks the upstream's /health route. If the model server does not
     answer (PC off, or PC on and no server), it starts COMMAND in the background (a shell command; {host} in it
     becomes HOST) and answers 503 + Retry-After at once; it never holds a request while the model starts. Requests
@@ -67,7 +70,7 @@ def load_cached_wake():
 
 
 def load_cached_ensure():
-    """The config file of the most recent --ensure-served run ('' when it had none)."""
+    """The config file of the most recent --serve-default run ('' when it had none)."""
     try:
         with open(CACHE) as f:
             return str(json.load(f).get("ensure") or "")
@@ -106,7 +109,7 @@ def take_flag(args, name):
     return name in args, [a for a in args if a != name]
 
 
-CONF_KEYS = ("WAKE_HOST", "WAKE_CMD", "WAKE_TIMEOUT", "MODEL_ALIAS")
+CONF_KEYS = ("WAKE_HOST", "WAKE_CMD", "WAKE_TIMEOUT", "MODEL_ALIAS", "IDLE_MINUTES")
 CONF_DEFAULT = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
                             "llmproxy", "llmproxy.conf")
 
@@ -117,7 +120,7 @@ def read_conf(path):
         with open(path) as f:
             lines = f.read().splitlines()
     except OSError as e:
-        raise SystemExit(f"proxy: --ensure-served: cannot read the config file {path}: {e.strerror}") from None
+        raise SystemExit(f"proxy: --serve-default: cannot read the config file {path}: {e.strerror}") from None
     conf = {}
     for n, line in enumerate(lines, 1):
         line = line.strip()
@@ -138,7 +141,10 @@ def ensure_settings(path):
     c = read_conf(path)
     if not (c.get("WAKE_HOST") and c.get("WAKE_CMD")):
         raise SystemExit(f"proxy: {path}: WAKE_HOST and WAKE_CMD must both be set")
-    wake = {"host": c["WAKE_HOST"], "cmd": c["WAKE_CMD"]}
+    idle = c.get("IDLE_MINUTES") or "30"
+    if not idle.isdigit():
+        raise SystemExit(f"proxy: {path}: IDLE_MINUTES must be whole minutes (0 = never unload), not {idle!r}")
+    wake = {"host": c["WAKE_HOST"], "cmd": c["WAKE_CMD"].replace("{idle_minutes}", idle)}
     if c.get("WAKE_TIMEOUT"):
         wake["timeout"] = c["WAKE_TIMEOUT"]
     return wake_settings(wake, {}), (c.get("MODEL_ALIAS", "default") or None)
@@ -173,11 +179,11 @@ ARGS = sys.argv[1:]
 SELFTEST = ARGS[:1] == ["--selftest"]
 CSS, ARGS = take_css(ARGS)                   # --css dashboard-dark: a css file the dashboard also loads
 WAKE_FLAGS, ARGS = take_wake(ARGS)           # --wake-host/--wake-cmd/--wake-timeout: wake the model's PC on demand
-ENSURE, ARGS = take_flag(ARGS, "--ensure-served")   # model PC, wake command and model alias: from the config file
+ENSURE, ARGS = take_flag(ARGS, "--serve-default")   # model PC, wake command and model alias: from the config file
 CONF_PATH, ARGS = take_opt(ARGS, "--config")
 FROM_CACHE = not ARGS and load_cached()      # started without parameters: reuse the last ones
 if CONF_PATH and not ENSURE and not SELFTEST:
-    raise SystemExit("proxy: --config FILE goes with --ensure-served")
+    raise SystemExit("proxy: --config FILE goes with --serve-default")
 ENSURE_CONF = ""                             # the config file of this run, when it ensures the model is served
 if ENSURE or (FROM_CACHE and load_cached_ensure() and not SELFTEST):
     ENSURE_CONF = os.path.abspath(os.path.expanduser(CONF_PATH or (FROM_CACHE and load_cached_ensure()) or CONF_DEFAULT))
@@ -185,7 +191,7 @@ if ENSURE_CONF and not SELFTEST:
     _wake, ALIAS = ensure_settings(ENSURE_CONF)
     WAKE = wake_settings(WAKE_FLAGS, _wake)
 else:
-    ALIAS = None                             # the model id clients may use (MODEL_ALIAS), only with --ensure-served
+    ALIAS = None                             # the model id clients may use (MODEL_ALIAS), only with --serve-default
     WAKE = wake_settings(WAKE_FLAGS, load_cached_wake() if FROM_CACHE else {})
 # missing trailing arguments fall back to the defaults
 UPSTREAM, PORT, LOGDIR = (FROM_CACHE or ARGS + DEFAULTS[len(ARGS):])[:3]
@@ -1534,11 +1540,11 @@ def selftest_wake():
 
 
 def selftest_ensure():
-    """--ensure-served: the config file, the cached config path, and the model alias end to end through the handler."""
+    """--serve-default: the config file, the cached config path, and the model alias end to end through the handler."""
     global CACHE, UPSTREAM, WAKER, LOGFILE, ALIAS
     import tempfile
-    assert take_flag(["a", "--ensure-served", "b"], "--ensure-served") == (True, ["a", "b"])
-    assert take_flag(["a"], "--ensure-served") == (False, ["a"])
+    assert take_flag(["a", "--serve-default", "b"], "--serve-default") == (True, ["a", "b"])
+    assert take_flag(["a"], "--serve-default") == (False, ["a"])
     saved = CACHE, UPSTREAM, WAKER, LOGFILE, ALIAS, dict(SERVED)
     with tempfile.TemporaryDirectory() as tmp:
         CACHE, LOGFILE = os.path.join(tmp, "c", "last.json"), os.path.join(tmp, "log.jsonl")
@@ -1553,9 +1559,13 @@ def selftest_ensure():
         ok = conf('# the PC\nWAKE_HOST = 10.0.0.2\nWAKE_CMD="bash wake.sh {host}"\nWAKE_TIMEOUT=90\n')
         assert ensure_settings(ok) == ({"host": "10.0.0.2", "cmd": "bash wake.sh {host}", "timeout": "90"}, "default")
         assert ensure_settings(conf("WAKE_HOST=h\nWAKE_CMD=c\nMODEL_ALIAS=main\n"))[1] == "main"
+        assert ensure_settings(conf("WAKE_HOST=h\nWAKE_CMD=go {host} {idle_minutes}\n"))[0]["cmd"] == "go {host} 30"   # default 30
+        assert ensure_settings(conf("WAKE_HOST=h\nWAKE_CMD=go {idle_minutes}\nIDLE_MINUTES=5\n"))[0]["cmd"] == "go 5"
+        assert ensure_settings(conf("WAKE_HOST=h\nWAKE_CMD=go {idle_minutes}\nIDLE_MINUTES=0\n"))[0]["cmd"] == "go 0"
         assert ensure_settings(conf("WAKE_HOST=h\nWAKE_CMD=c\nMODEL_ALIAS=\n"))[1] is None     # empty: alias off
         for bad, word in (("WAKE_HOST=h\n", "WAKE_CMD"), ("WAKE_CMD=c\n", "WAKE_HOST"), ("WAKE_HOST=h\nWAKE_CMD=c\nFOO=1\n", "FOO"),
-                          ("WAKE_HOST=h\nWAKE_CMD=c\nnonsense\n", "nonsense"), ("WAKE_HOST=h\nWAKE_CMD=c\nWAKE_TIMEOUT=0\n", "timeout")):
+                          ("WAKE_HOST=h\nWAKE_CMD=c\nnonsense\n", "nonsense"), ("WAKE_HOST=h\nWAKE_CMD=c\nWAKE_TIMEOUT=0\n", "timeout"),
+                          ("WAKE_HOST=h\nWAKE_CMD=c\nIDLE_MINUTES=soon\n", "IDLE_MINUTES")):
             try:
                 ensure_settings(conf(bad))
             except SystemExit as e:
@@ -1615,7 +1625,7 @@ def selftest_ensure():
         def chat(model, **extra):
             return json.dumps({"model": model, "messages": [{"role": "user", "content": "hi"}], **extra}).encode()
         try:
-            ALIAS = None                                   # without --ensure-served nothing is rewritten
+            ALIAS = None                                   # without --serve-default nothing is rewritten
             call("POST", "/v1/chat/completions", chat("default"))
             assert json.loads(seen[-1])["model"] == "default"
             assert [m["id"] for m in json.loads(call("GET", "/v1/models")[1])["data"]] == ["/models/q.gguf"]
@@ -1851,7 +1861,7 @@ if __name__ == "__main__":
         print(f"proxy: wake on demand: when a request finds {WAKER.health_url} not answering, answer 503 and run "
               f"{WAKE['cmd']!r} for {WAKE['host']} in the background (an attempt lasts up to {WAKER.timeout:.0f} s)")
     else:
-        print("proxy: wake on demand: off (needs --ensure-served)")
+        print("proxy: wake on demand: off (needs --serve-default)")
     if ALIAS:
         print(f"proxy: model alias: requests for model {ALIAS!r} go to the id the upstream serves; "
               f"{ALIAS!r} is listed in /v1/models")

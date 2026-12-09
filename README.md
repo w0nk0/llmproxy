@@ -44,11 +44,11 @@ cached as an absolute path.
 
 Then point the client at `http://localhost:<port>` (e.g. `base_url="http://localhost:8787/v1"`).
 
-## Ensure the model is served (`--ensure-served`)
+## Ensure the model is served (`--serve-default`)
 
 One flag; everything about the model's PC is in a config file (`llmproxy.conf.example`, default
 `~/.config/llmproxy/llmproxy.conf`, or `--config FILE`): `WAKE_HOST`, `WAKE_CMD` (e.g. `wake-and-serve.sh`),
-optional `WAKE_TIMEOUT`, optional `MODEL_ALIAS` (default `default`). With the flag the proxy
+optional `WAKE_TIMEOUT`, optional `MODEL_ALIAS` (default `default`), optional `IDLE_MINUTES` (default 30; `{idle_minutes}` in `WAKE_CMD` becomes it and `wake-and-serve.sh` hands it to `strata-launch run-default --idle-minutes`, so a model the proxy started is unloaded from the GPU after that many idle minutes). With the flag the proxy
 
 - starts the model on demand (see Wake on demand below: 503 + Retry-After while it starts), and
 - rewrites `"model": "default"` in request bodies to the id the upstream really serves, and lists `default` first in
