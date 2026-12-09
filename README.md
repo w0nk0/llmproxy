@@ -44,6 +44,19 @@ cached as an absolute path.
 
 Then point the client at `http://localhost:<port>` (e.g. `base_url="http://localhost:8787/v1"`).
 
+## Ensure the model is served (`--ensure-served`)
+
+One flag; everything about the model's PC is in a config file (`llmproxy.conf.example`, default
+`~/.config/llmproxy/llmproxy.conf`, or `--config FILE`): `WAKE_HOST`, `WAKE_CMD` (e.g. `wake-and-serve.sh`),
+optional `WAKE_TIMEOUT`, optional `MODEL_ALIAS` (default `default`). With the flag the proxy
+
+- starts the model on demand (see Wake on demand below: 503 + Retry-After while it starts), and
+- rewrites `"model": "default"` in request bodies to the id the upstream really serves, and lists `default` first in
+  `GET /v1/models`. A harness needs only: base URL = the proxy, model = `default`.
+
+Other model names pass through untouched. The config path is remembered for a start without arguments.
+The old `--wake-host/--wake-cmd/--wake-timeout` flags still work (no alias); prefer the config file.
+
 ## Wake on demand
 
 For a model that lives on a PC that is switched off most of the time, or whose model server is not always running.

@@ -8,7 +8,19 @@ Point any OpenAI-compatible client at http://localhost:PORT. Every request is
 forwarded byte-for-byte (streaming included); the only path not proxied is /
 (the dashboard) and /stats (the same numbers as JSON).
 
-Wake on demand: --wake-host HOST --wake-cmd COMMAND [--wake-timeout SECONDS]   (host and command go together)
+Ensure the model is served: --ensure-served [--config FILE]
+    Everything about the model's PC is in a config file (default ~/.config/llmproxy/llmproxy.conf), KEY=VALUE lines:
+        WAKE_HOST=192.168.0.175      the PC that serves the model (required)
+        WAKE_CMD=bash /path/wake-and-serve.sh /path/nobara.conf {host}     (required; {host} becomes WAKE_HOST)
+        WAKE_TIMEOUT=60              seconds one start attempt lasts (optional)
+        MODEL_ALIAS=default          the model id clients may use whatever the server calls its model (optional;
+                                     "default" when absent, empty switches the alias off)
+    With the flag, the proxy (1) starts the model on demand (below) and (2) rewrites "model": "<alias>" in every
+    request body to the id the upstream really serves, and lists the alias in GET /v1/models. A client is
+    configured once: base URL = this proxy, model = default.
+    (--wake-host/--wake-cmd/--wake-timeout still work as before, without the alias; prefer the config file.)
+
+Wake on demand (what --ensure-served does with WAKE_HOST/WAKE_CMD/WAKE_TIMEOUT):
     Before EVERY request is forwarded, the proxy asks the upstream's /health route. If the model server does not
     answer (PC off, or PC on and no server), it starts COMMAND in the background (a shell command; {host} in it
     becomes HOST) and answers 503 + Retry-After at once; it never holds a request while the model starts. Requests
@@ -54,11 +66,20 @@ def load_cached_wake():
         return {}
 
 
-def save_cached(upstream, port, logdir, wake=None):
+def load_cached_ensure():
+    """The config file of the most recent --ensure-served run ('' when it had none)."""
+    try:
+        with open(CACHE) as f:
+            return str(json.load(f).get("ensure") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def save_cached(upstream, port, logdir, wake=None, ensure=""):
     try:
         os.makedirs(os.path.dirname(CACHE), exist_ok=True)
         with open(CACHE, "w") as f:
-            json.dump({"upstream": upstream, "port": port, "logdir": os.path.abspath(logdir), "wake": wake or {}}, f)
+            json.dump({"upstream": upstream, "port": port, "logdir": os.path.abspath(logdir), "wake": wake or {}, "ensure": ensure}, f)
     except OSError as e:
         print(f"proxy: cannot cache start parameters in {CACHE}: {e}")
 
@@ -78,6 +99,49 @@ def take_css(args):
     """--css NAME (a file in the proxy directory or its themes dir): returns (theme, the rest)."""
     css, rest = take_opt(args, "--css", "--theme")
     return (css.removesuffix(".css") if css is not None else None), rest
+
+
+def take_flag(args, name):
+    """A bare --name flag: returns (given, the rest)."""
+    return name in args, [a for a in args if a != name]
+
+
+CONF_KEYS = ("WAKE_HOST", "WAKE_CMD", "WAKE_TIMEOUT", "MODEL_ALIAS")
+CONF_DEFAULT = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                            "llmproxy", "llmproxy.conf")
+
+
+def read_conf(path):
+    """The KEY=VALUE lines of the proxy's config file (blank lines and #comments ignored, quotes stripped)."""
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        raise SystemExit(f"proxy: --ensure-served: cannot read the config file {path}: {e.strerror}") from None
+    conf = {}
+    for n, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, eq, val = line.partition("=")
+        key, val = key.strip(), val.strip()
+        if not eq or key not in CONF_KEYS:
+            raise SystemExit(f"proxy: {path}:{n}: expected KEY=VALUE with KEY one of {', '.join(CONF_KEYS)}: {line}")
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        conf[key] = val
+    return conf
+
+
+def ensure_settings(path):
+    """(wake settings, model alias or None) from the config file; the host and the command are required."""
+    c = read_conf(path)
+    if not (c.get("WAKE_HOST") and c.get("WAKE_CMD")):
+        raise SystemExit(f"proxy: {path}: WAKE_HOST and WAKE_CMD must both be set")
+    wake = {"host": c["WAKE_HOST"], "cmd": c["WAKE_CMD"]}
+    if c.get("WAKE_TIMEOUT"):
+        wake["timeout"] = c["WAKE_TIMEOUT"]
+    return wake_settings(wake, {}), (c.get("MODEL_ALIAS", "default") or None)
 
 
 def take_wake(args):
@@ -109,8 +173,20 @@ ARGS = sys.argv[1:]
 SELFTEST = ARGS[:1] == ["--selftest"]
 CSS, ARGS = take_css(ARGS)                   # --css dashboard-dark: a css file the dashboard also loads
 WAKE_FLAGS, ARGS = take_wake(ARGS)           # --wake-host/--wake-cmd/--wake-timeout: wake the model's PC on demand
+ENSURE, ARGS = take_flag(ARGS, "--ensure-served")   # model PC, wake command and model alias: from the config file
+CONF_PATH, ARGS = take_opt(ARGS, "--config")
 FROM_CACHE = not ARGS and load_cached()      # started without parameters: reuse the last ones
-WAKE = wake_settings(WAKE_FLAGS, load_cached_wake() if FROM_CACHE else {})
+if CONF_PATH and not ENSURE and not SELFTEST:
+    raise SystemExit("proxy: --config FILE goes with --ensure-served")
+ENSURE_CONF = ""                             # the config file of this run, when it ensures the model is served
+if ENSURE or (FROM_CACHE and load_cached_ensure() and not SELFTEST):
+    ENSURE_CONF = os.path.abspath(os.path.expanduser(CONF_PATH or (FROM_CACHE and load_cached_ensure()) or CONF_DEFAULT))
+if ENSURE_CONF and not SELFTEST:
+    _wake, ALIAS = ensure_settings(ENSURE_CONF)
+    WAKE = wake_settings(WAKE_FLAGS, _wake)
+else:
+    ALIAS = None                             # the model id clients may use (MODEL_ALIAS), only with --ensure-served
+    WAKE = wake_settings(WAKE_FLAGS, load_cached_wake() if FROM_CACHE else {})
 # missing trailing arguments fall back to the defaults
 UPSTREAM, PORT, LOGDIR = (FROM_CACHE or ARGS + DEFAULTS[len(ARGS):])[:3]
 PORT = int(PORT)
@@ -1021,6 +1097,7 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             return self.wfile.write(msg)
 
+        body = rewrite_alias(body)
         headers = {k: v for k, v in self.headers.items() if k.lower() not in DROP}
         req = urllib.request.Request(upstream_url(self.path), body or None, headers, method=self.command)
         t0 = time.time()
@@ -1102,6 +1179,9 @@ class H(BaseHTTPRequestHandler):
         else:
             try:
                 data = resp.read()
+                if ALIAS and code == 200 and self.command == "GET" and urllib.parse.urlparse(self.path).path in (
+                        "/v1/models", "/models"):
+                    data = add_alias_model(data)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -1164,6 +1244,46 @@ def check_served(timeout=3.0):
             SERVED["last"] = models[0]["id"]
     except Exception:
         SERVED.update(state="down", models=[], checked=time.time())
+
+
+def real_model_id():
+    """The id the upstream serves now (a loaded model first), looked up again when the last look is over 5 s old."""
+    if SERVED["state"] != "up" or time.time() - SERVED["checked"] > 5:
+        check_served()
+    ms = SERVED["models"]
+    pick = next((m for m in ms if m["status"] in (None, "loaded")), None) or (ms[0] if ms else None)
+    return pick["id"] if pick else None
+
+
+def rewrite_alias(body):
+    """A request body whose "model" is the alias, with the id the upstream really serves; anything else untouched."""
+    if not ALIAS or not body:
+        return body
+    try:
+        j = json.loads(body)
+    except ValueError:
+        return body
+    if not isinstance(j, dict) or j.get("model") != ALIAS:
+        return body
+    real = real_model_id()
+    if not real or real == ALIAS:
+        return body                       # nothing known to map to: let the upstream answer for itself
+    j["model"] = real
+    return json.dumps(j).encode()
+
+
+def add_alias_model(data):
+    """A /v1/models answer with the alias listed first, carrying the first model's other fields (context size ...)."""
+    try:
+        j = json.loads(data)
+    except ValueError:
+        return data
+    items = j.get("data") if isinstance(j, dict) else None
+    if not isinstance(items, list) or any(isinstance(m, dict) and m.get("id") == ALIAS for m in items):
+        return data
+    first = next((m for m in items if isinstance(m, dict)), {})
+    j["data"] = [{**first, "id": ALIAS, "object": "model"}] + items
+    return json.dumps(j).encode()
 
 
 def watch_served():
@@ -1413,6 +1533,121 @@ def selftest_wake():
             CACHE, UPSTREAM, WAKER, LOGFILE = saved
 
 
+def selftest_ensure():
+    """--ensure-served: the config file, the cached config path, and the model alias end to end through the handler."""
+    global CACHE, UPSTREAM, WAKER, LOGFILE, ALIAS
+    import tempfile
+    assert take_flag(["a", "--ensure-served", "b"], "--ensure-served") == (True, ["a", "b"])
+    assert take_flag(["a"], "--ensure-served") == (False, ["a"])
+    saved = CACHE, UPSTREAM, WAKER, LOGFILE, ALIAS, dict(SERVED)
+    with tempfile.TemporaryDirectory() as tmp:
+        CACHE, LOGFILE = os.path.join(tmp, "c", "last.json"), os.path.join(tmp, "log.jsonl")
+
+        def conf(text):
+            path = os.path.join(tmp, "llmproxy.conf")
+            with open(path, "w") as f:
+                f.write(text)
+            return path
+
+        # the config file: comments, quotes, defaults, and every mistake named
+        ok = conf('# the PC\nWAKE_HOST = 10.0.0.2\nWAKE_CMD="bash wake.sh {host}"\nWAKE_TIMEOUT=90\n')
+        assert ensure_settings(ok) == ({"host": "10.0.0.2", "cmd": "bash wake.sh {host}", "timeout": "90"}, "default")
+        assert ensure_settings(conf("WAKE_HOST=h\nWAKE_CMD=c\nMODEL_ALIAS=main\n"))[1] == "main"
+        assert ensure_settings(conf("WAKE_HOST=h\nWAKE_CMD=c\nMODEL_ALIAS=\n"))[1] is None     # empty: alias off
+        for bad, word in (("WAKE_HOST=h\n", "WAKE_CMD"), ("WAKE_CMD=c\n", "WAKE_HOST"), ("WAKE_HOST=h\nWAKE_CMD=c\nFOO=1\n", "FOO"),
+                          ("WAKE_HOST=h\nWAKE_CMD=c\nnonsense\n", "nonsense"), ("WAKE_HOST=h\nWAKE_CMD=c\nWAKE_TIMEOUT=0\n", "timeout")):
+            try:
+                ensure_settings(conf(bad))
+            except SystemExit as e:
+                assert word in str(e), (bad, e)
+            else:
+                raise AssertionError(f"accepted {bad!r}")
+        try:
+            ensure_settings(os.path.join(tmp, "missing.conf"))
+        except SystemExit as e:
+            assert "cannot read" in str(e), e
+        else:
+            raise AssertionError("accepted a missing config file")
+        # the config path is remembered for a start without parameters; older caches have none
+        save_cached("http://u:1", "8181", tmp, {"host": "h", "cmd": "c"}, "/x/llmproxy.conf")
+        assert load_cached_ensure() == "/x/llmproxy.conf"
+        save_cached("http://u:1", "8181", tmp)
+        assert load_cached_ensure() == ""
+
+        seen = []                                          # what the stand-in model server received
+
+        class Hd(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, body):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self.reply(json.dumps({"data": [{"id": "/models/q.gguf", "object": "model", "meta": {"n_ctx": 4096}}]}).encode()
+                           if self.path == "/v1/models" else b'{"status":"ok"}')
+
+            def do_POST(self):
+                seen.append(self.rfile.read(int(self.headers.get("content-length") or 0)))
+                self.reply(json.dumps({"choices": [{"message": {"content": "hello"}}],
+                                       "usage": {"prompt_tokens": 3, "completion_tokens": 1}}).encode())
+        up = ThreadingHTTPServer(("127.0.0.1", 0), Hd)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+
+        class Q(H):
+            def log_message(self, *a):
+                pass
+        front = ThreadingHTTPServer(("127.0.0.1", 0), Q)
+        threading.Thread(target=front.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{front.server_address[1]}"
+        UPSTREAM, WAKER = f"http://127.0.0.1:{up.server_address[1]}", None
+        SERVED.update(state="unknown", models=[], checked=0.0, last=None)
+
+        def call(method, path, body=None):
+            req = urllib.request.Request(base + path, body, {"Content-Type": "application/json"}, method=method)
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return r.status, r.read()
+
+        def chat(model, **extra):
+            return json.dumps({"model": model, "messages": [{"role": "user", "content": "hi"}], **extra}).encode()
+        try:
+            ALIAS = None                                   # without --ensure-served nothing is rewritten
+            call("POST", "/v1/chat/completions", chat("default"))
+            assert json.loads(seen[-1])["model"] == "default"
+            assert [m["id"] for m in json.loads(call("GET", "/v1/models")[1])["data"]] == ["/models/q.gguf"]
+            ALIAS = "default"
+            call("POST", "/v1/chat/completions", chat("default", stream=False, temperature=0.2))
+            sent = json.loads(seen[-1])
+            assert sent["model"] == "/models/q.gguf" and sent["temperature"] == 0.2 and sent["messages"], sent
+            call("POST", "/v1/chat/completions", chat("/models/q.gguf"))        # the real id and other names pass as they are
+            assert json.loads(seen[-1])["model"] == "/models/q.gguf"
+            call("POST", "/v1/chat/completions", chat("other"))
+            assert json.loads(seen[-1])["model"] == "other"
+            call("POST", "/v1/chat/completions", b"not json")
+            assert seen[-1] == b"not json"
+            call("POST", "/v1/chat/completions", json.dumps({"messages": []}).encode())   # no model field: left alone
+            assert "model" not in json.loads(seen[-1])
+            models = json.loads(call("GET", "/v1/models")[1])["data"]           # the alias first, with the model's own fields
+            assert [m["id"] for m in models] == ["default", "/models/q.gguf"] and models[0]["meta"] == {"n_ctx": 4096}, models
+            # a server that lists the alias itself is not listed twice; no known model: the request goes through unchanged
+            assert add_alias_model(json.dumps({"data": [{"id": "default"}]}).encode()) == json.dumps({"data": [{"id": "default"}]}).encode()
+            assert [m["id"] for m in json.loads(add_alias_model(b'{"data": []}'))["data"]] == ["default"]
+            SERVED.update(state="down", models=[], checked=time.time())
+            up.shutdown()
+            up.server_close()
+            assert rewrite_alias(chat("default")) == chat("default")
+        finally:
+            front.shutdown()
+            front.server_close()
+            CACHE, UPSTREAM, WAKER, LOGFILE, ALIAS, served = saved
+            SERVED.clear()
+            SERVED.update(served)
+
+
 def selftest():
     sample = {"first": 100.0, "out": "Hello", "snippets": []}
     capture_snippet(sample, 100.0)
@@ -1601,13 +1836,14 @@ if(/<br/.test(row))throw new Error("a request must be one row, not two: "+row);
     assert SERVED["last"] is None                       # nothing seen yet; a later outage keeps the last id seen
     UPSTREAM = saved
     selftest_wake()
+    selftest_ensure()
     print("selftest ok")
 
 
 if __name__ == "__main__":
     if SELFTEST:
         raise SystemExit(selftest())
-    save_cached(UPSTREAM, PORT, LOGDIR, WAKE)
+    save_cached(UPSTREAM, PORT, LOGDIR, WAKE, ENSURE_CONF)
     if FROM_CACHE:
         print(f"proxy: no parameters given, reusing the last ones from {CACHE}")
     if WAKE:
@@ -1615,7 +1851,10 @@ if __name__ == "__main__":
         print(f"proxy: wake on demand: when a request finds {WAKER.health_url} not answering, answer 503 and run "
               f"{WAKE['cmd']!r} for {WAKE['host']} in the background (an attempt lasts up to {WAKER.timeout:.0f} s)")
     else:
-        print("proxy: wake on demand: off (needs --wake-host and --wake-cmd)")
+        print("proxy: wake on demand: off (needs --ensure-served)")
+    if ALIAS:
+        print(f"proxy: model alias: requests for model {ALIAS!r} go to the id the upstream serves; "
+              f"{ALIAS!r} is listed in /v1/models")
     print(f"proxy on :{PORT} -> {UPSTREAM}, dashboard http://localhost:{PORT}/, "
           f"log {LOGFILE}")
     threading.Thread(target=watch_served, daemon=True).start()

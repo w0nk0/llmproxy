@@ -1,0 +1,14 @@
+# llmproxy config for --ensure-served. Copy to ~/.config/llmproxy/llmproxy.conf (or give --config FILE).
+# KEY=VALUE, one per line; # starts a comment.
+
+# The PC that serves the model, and the command that wakes it and makes sure the model is running there.
+# {host} in the command becomes WAKE_HOST. The command must be safe to repeat (wake-and-serve.sh is).
+WAKE_HOST=192.168.0.175
+WAKE_CMD=bash /home/nico/projects/LLMproxy/wake-and-serve.sh /home/nico/.config/llmproxy/nobara.conf {host}
+
+# Seconds one start attempt lasts before the next request may start another (default 60).
+#WAKE_TIMEOUT=60
+
+# The model id clients can always use. Requests for it are rewritten to the id the server really serves, and it is
+# listed in GET /v1/models. Default "default"; an empty value switches the alias off.
+#MODEL_ALIAS=default
