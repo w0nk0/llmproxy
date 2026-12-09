@@ -46,8 +46,10 @@ Then point the client at `http://localhost:<port>` (e.g. `base_url="http://local
 
 ## Wake on demand
 
-For a model that lives on a PC that is switched off most of the time. Give the proxy the PC's address
-and a command that wakes it:
+For a model that lives on a PC that is switched off most of the time, or whose model server is not always running.
+Give the proxy the PC's address and a command that gets the model served (wake the PC, start the server). On
+**every request** the proxy checks the model's `/health`; when the model is not there it starts that command in
+the background and answers **503** at once, until the model is up. Clients retry (see below).
 
 ```bash
 python3 llmproxy.py http://192.168.0.175:8080 8181 \
@@ -56,30 +58,40 @@ python3 llmproxy.py http://192.168.0.175:8080 8181 \
 
 | Flag | Meaning |
 |------|---------|
-| `--wake-host HOST` | the PC the model runs on (IP or name). It is pinged to tell "PC off" from "PC on, model server not up". Required with `--wake-cmd`. |
-| `--wake-cmd COMMAND` | a shell command that wakes the PC; `{host}` in it becomes `HOST` (shell-quoted). Required with `--wake-host`. |
-| `--wake-timeout SECONDS` | how long to wait for the model after waking (default 300: a boot plus loading the model). Optional. |
+| `--wake-host HOST` | the PC the model runs on (IP or name); what `{host}` stands for. Required with `--wake-cmd`. |
+| `--wake-cmd COMMAND` | a shell command that gets the model served; `{host}` in it becomes `HOST` (shell-quoted). Required with `--wake-host`. **It must be safe to run when the PC is already on and when the model is already starting**: it runs whenever the model is not answering, not only when the PC is off. |
+| `--wake-timeout SECONDS` | how long one start attempt may last (default 300), counted from the first request that found the model down. Then the command is killed and the next request may start a new attempt. Optional. |
 
 Before it forwards a request, the proxy asks the upstream's `/health` route:
 
-- **Answers** (any HTTP status below 500, so also a 404 from a server without a health route): the request goes through as usual.
-- **503** (llama.cpp's "loading model"): the PC is on and the model is loading. No wake command; the request waits.
-- **No answer, or another 5xx**: if `HOST` answers ping, no wake command (the PC is up, the model server is not
-  there yet); otherwise `COMMAND` runs once. Then `/health` is polled every 3 s.
+- **Answers** (any HTTP status below 500, so also a 404 from a server without a health route): the request goes
+  through as usual, with no delay.
+- **503** (llama.cpp's "loading model"): the model is loading. Nothing is started; the client gets 503.
+- **No answer, or another 5xx** (PC off, PC on but no server, server stopped or crashed): `COMMAND` is started in the
+  background, once, and the client gets `503` with `Retry-After: 15` and an OpenAI-style error body
+  (`error.type: model_unavailable`). `/health` is polled every 3 s until it answers or the timeout passes.
 
-The request is held until `/health` answers, then forwarded. If that takes longer than the timeout, the client gets
-`503` with `Retry-After: 30` and an OpenAI-style error body; the next request starts a new attempt. Requests that
-arrive during an attempt share it, so one outage sends one wake command. Progress is printed on stdout
-(`proxy: wake: ...`), including the command's exit code and output.
+A request is **never held** while the model starts. Every request during the attempt gets the same 503 straight away
+and does not start another command: one outage, one command. When the model answers, the next request is forwarded.
+If it is stopped again later (by hand, or by an idle timeout in the future), the next request starts it again.
+Progress is printed on stdout (`proxy: wake: ...`), including the command's exit code and output.
+
+**Clients must retry a 503.** A cold start (boot, ssh, loading the weights) takes minutes, so a client that retries
+twice and gives up will fail the first request after an idle period. Set the retry count/backoff of the agent (for
+example `max_retries` and a long enough total timeout), or send a throwaway request to warm the model up first.
 
 - Only the wake command's own exit code is ignored: a script that sends the packet and then fails on a later
   line still counts, because `/health` is what decides whether the model came up.
 - Never wakes the PC: `GET /health` through the proxy (a monitor sees the real state), `OPTIONS`, `HEAD`, and the
   `%tps` chat commands. Any other request does, including a client that polls `/v1/models`.
-- The wait is not counted in time-to-first-token or the prefill and decode stats.
-- **The model server must start by itself after the PC boots, or the wake command must start it.** The proxy wakes
-  the PC; it does not start the server. A wake command can do both, e.g. send the packet, wait for ssh, then run an
-  idempotent "serve the default model" command on the PC (see SERVICE.md). The command is held to the same timeout.
+- The start is not counted in time-to-first-token or the prefill and decode stats (a 503 is not a forwarded request).
+- **The wake command must start the model server, not only the PC.** The proxy does not start the server itself. A
+  wake command can do both, e.g. send the packet, wait for ssh, then run an idempotent "serve the default model"
+  command on the PC (see SERVICE.md). The command is killed at the attempt timeout; a server it already launched
+  detached (its own session) keeps running.
+- A server that stays up but unloads its weights and answers `/health` 200 (Strata's `loaded:false`) counts as up:
+  it loads on the next request, and that request waits inside the server, not behind a 503. For an idle unload that
+  should end in a 503 and a restart, the unload has to stop the server process.
 - `--wake-cmd` is run by a shell, as written on your own command line. Nothing from a request ever reaches it.
 - Like the other parameters, the wake settings are cached for a start without arguments. A start *with* arguments
   replaces the cache: repeat the wake flags, or the wake is off (the startup line says which). Wake flags alone

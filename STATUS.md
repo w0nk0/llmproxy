@@ -38,9 +38,16 @@ _Last updated 2026-12-08_
   `ssh HOST ~/Strata/launch/strata-launch run-default --port 8080 --host 0.0.0.0 --no-ask`. Run for real against the
   live server: 0.8 s, "already running", same pid and GPU memory before and after. The branch that really starts a model
   is covered by tests with a fake only, not by a live start: Nobara's model was not stopped for it.
-- **Gap: the wake command only runs when the PC does not answer ping.** If Nobara is on (it is also the desktop)
-  and its model server is not, the proxy waits for `/health` and ends in the 503; nothing calls `run-default`.
-  Fix, if wanted: run the wake command whenever the model is down (it is repeatable now) and drop the ping gate.
+- **Changed 2026-12-09 (user spec): start on every outage, 503 while it loads.** The ping gate is removed (the
+  command runs whenever `/health` does not answer, also with the PC on), and a request is never held: it gets a 503
+  with `Retry-After: 15` at once while the command runs in the background. Selftest rewritten for it (3 consecutive
+  runs ok; 9 code mutations caught after adding a long-running-command test: hold, no command when down, command
+  while loading, no one-attempt guard, no restart after a finished attempt, /health or OPTIONS starting the model,
+  no Retry-After, command blocking the poller). The older "held request" rehearsal above no longer describes the
+  behaviour. Not run against the real chain yet: proxy started, Nobara's model stopped, request, 503, model loaded,
+  retry 200 (needs the model stopped on Nobara: the user's call).
+- **Client risk:** a cold start takes minutes; a client with two quick retries gives up. Hermes/OpenAI-SDK retry
+  settings must be raised, or an optional `--wake-hold` built.
 - Not running on Nobara: `llmproxy-relaunch.service` is masked, but `strata-launch` started its own proxy on
   Nobara :8181 at 2026-12-09 10:16 (`~/projects/LLMproxy`, the old checkout). Left running.
 - `~/wake-nobara.sh` (and its copy in `~/.local/bin`) exits 127: `ether-wake` is not installed on the MiniPC. The

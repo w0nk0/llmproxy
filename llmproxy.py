@@ -9,10 +9,13 @@ forwarded byte-for-byte (streaming included); the only path not proxied is /
 (the dashboard) and /stats (the same numbers as JSON).
 
 Wake on demand: --wake-host HOST --wake-cmd COMMAND [--wake-timeout SECONDS]   (host and command go together)
-    Before a request is forwarded, the proxy asks the upstream's /health route. If the model server does not
-    answer, it runs COMMAND (a shell command; {host} in it becomes HOST) unless HOST answers ping, then holds
-    the request until /health answers, up to SECONDS (default 300), and answers 503 + Retry-After if it does not.
-    Requests that arrive meanwhile share the one attempt. GET /health itself and OPTIONS never wake the PC.
+    Before EVERY request is forwarded, the proxy asks the upstream's /health route. If the model server does not
+    answer (PC off, or PC on and no server), it starts COMMAND in the background (a shell command; {host} in it
+    becomes HOST) and answers 503 + Retry-After at once; it never holds a request while the model starts. Requests
+    that arrive meanwhile get the 503 too and share the one attempt (one command per outage, for up to SECONDS,
+    default 300; then the next request tries again). When /health answers again requests are forwarded as usual,
+    so a model that is stopped later (by hand, by an idle timeout) is started again by the next request.
+    GET /health itself and OPTIONS never start anything.
 
 Speed command: send `%tps` (also `;tps`, `::tps`, `/tps`) as a chat message from any client. The proxy
 answers it itself with the current tok/s stats as an assistant reply; nothing reaches the LLM.
@@ -829,17 +832,19 @@ def say(msg):
 
 
 class Attempt:
-    """One wake attempt: the requests waiting on it block on `done` and read `ok`."""
+    """One start attempt, running in the background: `done` is set when /health answered or the timeout passed."""
     def __init__(self):
         self.done, self.ok = threading.Event(), False
 
 
 class Waker:
-    """Starts the PC the model runs on when a request needs it.
+    """Starts the PC and the model server when a request finds the model not there.
 
-    ensure() asks the upstream's /health route. If the model server does not answer, one attempt runs the wake
-    command (unless the PC answers ping) and polls /health until it answers or `timeout` seconds have passed.
-    Requests that arrive during an attempt wait on that same attempt, so one outage sends one wake command."""
+    ensure() asks the upstream's /health route and returns True when the server answers. If it does not, ensure()
+    starts one attempt in the background (when none is running) and returns False at once, so the caller can answer
+    503. The attempt runs the wake command (whether or not the PC answers ping: a PC that is on but serves no model
+    needs the command too, so it must be safe to repeat) and polls /health until it answers or `timeout` seconds have
+    passed. Requests during an attempt only get False: one outage, one command."""
     POLL = 3.0                       # seconds between health checks while waiting
 
     def __init__(self, host, cmd, timeout=DEFAULT_WAKE_TIMEOUT, health_url=None, poll=None):
@@ -861,13 +866,6 @@ class Waker:
             return "loading" if e.code == 503 else "up" if e.code < 500 else "down"
         except Exception:
             return "down"
-
-    def pc_up(self):
-        """Does the PC answer one ping?"""
-        try:
-            return subprocess.run(["ping", "-c", "1", self.host], capture_output=True, timeout=5).returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
 
     def send_wake(self, timeout):
         """Run the wake command ({host} in it becomes the shell-quoted host). Returns its exit code, or None when
@@ -893,21 +891,20 @@ class Waker:
         return p.returncode
 
     def ensure(self):
-        """True when the model server answers (after waking its PC if need be), False when it did not in time."""
+        """True when the model server answers. False when it does not: an attempt to start it is then running
+        (started here if none was), and the caller answers 503. Never blocks on the attempt."""
         if self.status() == "up":
             return True
         with self.lock:
             if self.attempt is None or self.attempt.done.is_set():
                 self.attempt = Attempt()
                 threading.Thread(target=self._run, args=(self.attempt,), daemon=True).start()
-            a = self.attempt
-        a.done.wait(self.timeout + 30)
-        return a.ok
+        return False
 
     def _run(self, a):
         try:
             a.ok = self._wake_and_wait()
-        except Exception as e:           # whatever happens, the requests waiting on this attempt must be released
+        except Exception as e:           # whatever happens, the next request must be able to start a new attempt
             say(f"attempt failed: {e!r}")
         finally:
             a.done.set()
@@ -919,11 +916,9 @@ class Waker:
         if state == "loading":
             say(f"{self.health_url} says 503: the model is loading, waiting")
         elif state == "down":
-            if self.pc_up():
-                say(f"{self.host} answers ping but {self.health_url} does not: no wake command, waiting for the model server")
-            else:
-                say(f"{self.health_url} does not answer and {self.host} does not answer ping: running the wake command")
-                self.send_wake(max(deadline - time.time(), 0.1))
+            say(f"{self.health_url} does not answer: running the wake command for {self.host}")
+            # in its own thread: the command may run long (wait for ssh, load the model); /health says when it is done
+            threading.Thread(target=lambda: self.send_wake(max(deadline - time.time(), 0.1)), daemon=True).start()
         last = state
         while state != "up":
             if state != last:
@@ -995,14 +990,14 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             return self.wfile.write(data)
 
-        # model not there? wake its PC and hold the request (before t0: the wait is not time to first token)
+        # model not there? start it in the background and answer 503 now; clients retry (Retry-After)
         if WAKER and self.command not in ("OPTIONS", "HEAD") and route != "/health" and not WAKER.ensure():
             msg = json.dumps({"error": {"type": "model_unavailable", "message":
-                              f"{UPSTREAM} did not answer /health within {WAKER.timeout:.0f} s of the wake attempt; "
-                              f"try again shortly"}}).encode()
+                              f"{UPSTREAM} is not serving a model; it is being started (up to {WAKER.timeout:.0f} s). "
+                              f"Retry shortly."}}).encode()
             self.send_response(503)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Retry-After", "30")
+            self.send_header("Retry-After", "15")
             self.send_header("Content-Length", str(len(msg)))
             self.end_headers()
             return self.wfile.write(msg)
@@ -1213,12 +1208,9 @@ def selftest_wake():
 
         class Test(Waker):
             """Counts wake commands instead of running one; on_wake plays the PC booting."""
-            def __init__(self, *a, pc=False, on_wake=None, **k):
+            def __init__(self, *a, on_wake=None, **k):
                 super().__init__(*a, **k)
-                self.wakes, self.pc, self.on_wake = 0, pc, on_wake
-
-            def pc_up(self):
-                return self.pc
+                self.wakes, self.on_wake = 0, on_wake
 
             def send_wake(self, timeout):
                 self.wakes += 1
@@ -1246,37 +1238,61 @@ def selftest_wake():
         t0 = time.time()
         assert Waker("h", "sleep 30", 5, url).send_wake(0.3) is None and time.time() - t0 < 5
 
-        # PC off, server down: one wake command, then the request is let through once /health answers
+        def until(cond, secs=10):
+            t_end = time.time() + secs
+            while time.time() < t_end and not cond():
+                time.sleep(0.02)
+            return cond()
+
+        # model down: ensure() answers False AT ONCE (the caller sends a 503), the wake command runs in the background
+        # once, and a later request finds the server up
         w = Test("127.0.0.1", "unused", 10, url, poll=0.05, on_wake=lambda: later(0.3, start))
         t0 = time.time()
-        assert w.ensure() and w.wakes == 1 and time.time() - t0 > 0.25, (w.wakes, time.time() - t0)
+        assert w.ensure() is False and time.time() - t0 < 0.25, time.time() - t0     # never held while the model starts
+        assert until(lambda: w.ensure()) and w.wakes == 1, w.wakes
         stop_all()
-        # four requests at once share the one attempt
-        w = Test("127.0.0.1", "unused", 10, url, poll=0.05, on_wake=lambda: later(0.3, start))
+        # four requests at once all get False at once and share the one attempt
+        w = Test("127.0.0.1", "unused", 10, url, poll=0.05, on_wake=lambda: later(0.5, start))
         results = []
         threads = [threading.Thread(target=lambda: results.append(w.ensure())) for _ in range(4)]
         for t in threads:
             t.start()
         for t in threads:
             t.join(15)
-        assert results == [True] * 4 and w.wakes == 1, (results, w.wakes)
+        assert results == [False] * 4, results
+        assert until(lambda: w.ensure()) and w.wakes == 1, w.wakes
         stop_all()
-        # the PC answers ping but the model server is down: no wake command, just wait for the server
-        later(0.3, start)
-        w = Test("127.0.0.1", "unused", 10, url, poll=0.05, pc=True)
-        assert w.ensure() and w.wakes == 0
+        # the model server is down and the PC may well be on (it is also a desktop): the command runs all the same,
+        # it is what starts the model. It is run on every outage, not only when the PC is off
+        w = Test("127.0.0.1", "unused", 10, url, poll=0.05, on_wake=lambda: later(0.2, start))
+        assert not w.ensure() and until(lambda: w.ensure()) and w.wakes == 1
         stop_all()
-        # 503 = the model is loading, so the PC is on: no wake command even if ping gets no answer
+        # 503 = the model is loading: nothing to start, ensure() says False until the server answers
         s = start(503)
         later(0.3, lambda: setattr(s, "health", 200))
         w = Test("127.0.0.1", "unused", 10, url, poll=0.05)
-        assert w.ensure() and w.wakes == 0
+        assert w.ensure() is False and until(lambda: w.ensure()) and w.wakes == 0, w.wakes
         stop_all()
-        # it never comes up: False after the timeout, and a later request makes a fresh attempt
-        w = Test("127.0.0.1", "unused", 0.5, url, poll=0.05)
+        # it comes up, is stopped later (unloaded, killed), and the next request starts it again: a new attempt, a new command
+        w = Test("127.0.0.1", "unused", 10, url, poll=0.05, on_wake=lambda: later(0.2, start))
+        assert not w.ensure() and until(lambda: w.ensure()) and w.wakes == 1
+        assert until(lambda: w.attempt.done.is_set())
+        stop_all()
+        assert not w.ensure() and until(lambda: w.ensure()) and w.wakes == 2, w.wakes
+        stop_all()
+        # a real command that keeps running (it waits for the model to load) must not delay noticing that /health answers
+        w = Waker("127.0.0.1", "sleep 3", 10, url, poll=0.05)
+        later(0.3, start)
         t0 = time.time()
-        assert not w.ensure() and w.wakes == 1 and time.time() - t0 < 5
-        assert not w.ensure() and w.wakes == 2
+        assert not w.ensure()
+        assert until(lambda: w.attempt.done.is_set(), 2) and w.attempt.ok and time.time() - t0 < 2, time.time() - t0
+        stop_all()
+        # it never comes up: the attempt ends after the timeout, and only then may a later request start a new one
+        w = Test("127.0.0.1", "unused", 0.5, url, poll=0.05)
+        assert not w.ensure()
+        assert not w.ensure() and not w.ensure()                                      # during the attempt: no second command
+        assert until(lambda: w.attempt.done.is_set(), 5) and w.wakes == 1 and not w.attempt.ok, w.wakes
+        assert not w.ensure() and until(lambda: w.wakes == 2, 5), w.wakes
 
         # end to end through the real handler
         class Q(H):
@@ -1296,23 +1312,34 @@ def selftest_wake():
                 return e.code, e.read(), e.headers
         chat = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode()
         try:
-            WAKER = Test("127.0.0.1", "unused", 10, url, poll=0.05, on_wake=lambda: later(0.3, start))
+            WAKER = Test("127.0.0.1", "unused", 10, url, poll=0.05, on_wake=lambda: later(0.6, start))
             n = TOTAL["requests"]
-            code, data, _ = call("POST", "/v1/chat/completions", chat)       # the model is down: woken, then answered
-            assert code == 200 and b"hello" in data and WAKER.wakes == 1, (code, data, WAKER.wakes)
-            assert TOTAL["requests"] == n + 1 and list(LOG)[-1]["secs"] < 0.2, list(LOG)[-1]   # the wake is not decode time
-            code, data, _ = call("POST", "/v1/chat/completions", chat)       # now up: no second wake
-            assert code == 200 and WAKER.wakes == 1
-            stop_all()
-            WAKER = Test("127.0.0.1", "unused", 0.5, url, poll=0.05)
-            code, data, hdr = call("POST", "/v1/chat/completions", chat)     # it does not come up: a 503 to retry
+            t0 = time.time()
+            code, data, hdr = call("POST", "/v1/chat/completions", chat)     # the model is down: a 503 at once, not a wait
             err = json.loads(data)["error"]
             assert code == 503 and hdr["Retry-After"] and err["type"] == "model_unavailable", (code, data)
+            assert time.time() - t0 < 1.0 and TOTAL["requests"] == n, (time.time() - t0, TOTAL["requests"], n)
+            code, data, _ = call("POST", "/v1/chat/completions", chat)       # still starting: 503 again, no second command
+            assert code == 503 and WAKER.wakes <= 1
+            assert until(lambda: call("POST", "/v1/chat/completions", chat)[0] == 200)   # the client's retry gets through
+            assert WAKER.wakes == 1, WAKER.wakes
+            assert list(LOG)[-1]["secs"] < 0.2, list(LOG)[-1]                 # the start is not decode time
+            code, data, _ = call("POST", "/v1/chat/completions", chat)       # up: forwarded, no second command
+            assert code == 200 and b"hello" in data and WAKER.wakes == 1
+            stop_all()                                                       # the model goes away again: next request restarts it
+            code, data, _ = call("POST", "/v1/chat/completions", chat)
+            assert code == 503 and until(lambda: WAKER.wakes == 2), WAKER.wakes
+            assert until(lambda: call("POST", "/v1/chat/completions", chat)[0] == 200)   # its delayed start has happened
+            stop_all()
+            WAKER = Test("127.0.0.1", "unused", 0.5, url, poll=0.05)
+            code, data, hdr = call("POST", "/v1/chat/completions", chat)     # it never comes up: 503 each time
+            assert code == 503 and until(lambda: WAKER.attempt.done.is_set(), 5)
             n_wakes = WAKER.wakes
             assert call("GET", "/health")[0] == 502                          # /health shows the truth, it never wakes
             assert call("OPTIONS", "/v1/chat/completions")[0] == 502         # nor does a preflight
             tps = json.dumps({"messages": [{"role": "user", "content": "/tps"}]}).encode()
             assert call("POST", "/v1/chat/completions", tps)[0] == 200       # answered here, never sent upstream
+            time.sleep(0.4)                                                  # a wrongly started attempt runs in the background
             assert WAKER.wakes == n_wakes, (WAKER.wakes, n_wakes)
             WAKER = None                                                     # without the flags nothing changes
             assert call("POST", "/v1/chat/completions", chat)[0] == 502
@@ -1509,8 +1536,8 @@ if __name__ == "__main__":
         print(f"proxy: no parameters given, reusing the last ones from {CACHE}")
     if WAKE:
         WAKER = Waker(WAKE["host"], WAKE["cmd"], WAKE.get("timeout", DEFAULT_WAKE_TIMEOUT))
-        print(f"proxy: wake on demand: if {WAKER.health_url} does not answer, run {WAKE['cmd']!r} for {WAKE['host']} "
-              f"and wait up to {WAKER.timeout:.0f} s")
+        print(f"proxy: wake on demand: when a request finds {WAKER.health_url} not answering, answer 503 and run "
+              f"{WAKE['cmd']!r} for {WAKE['host']} in the background (an attempt lasts up to {WAKER.timeout:.0f} s)")
     else:
         print("proxy: wake on demand: off (needs --wake-host and --wake-cmd)")
     print(f"proxy on :{PORT} -> {UPSTREAM}, dashboard http://localhost:{PORT}/, "
