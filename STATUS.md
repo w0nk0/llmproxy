@@ -17,10 +17,11 @@ _Last updated 2026-12-09 (end of the session that built wake-on-demand; dev work
 - On Nobara, `strata-launch run-default` (the serve command) is idempotent and tested (`~/Strata/launch`, commits
   `80cb5e8`, `b66e11b`, `a4015e8`).
 
-**Running right now (not started by this work):**
-- MiniPC: a proxy, pid 3837261 since 2026-12-09 11:28, `./llmproxy.py http://nobara-pc.local:8080 8181`, **no wake
-  flags, old code**. Wake does nothing until it is restarted with the flags (command below). A Tailscale client
-  (100.100.4.4) was using it; not restarted without the owner's say-so.
+**Running right now:**
+- MiniPC: since 2026-12-09 12:33 the user service `llmproxy-relaunch` (current code, `f44a580`), **with the wake
+  flags**: `llmproxy.py http://192.168.0.175:8080 8181 --wake-host ... --wake-cmd "bash .../wake-and-serve.sh
+  ~/.config/llmproxy/nobara.conf {host}"` (exact command in SERVICE.md). `/v1/models` via :8181 answered 200. It
+  replaced the old hand-started proxy (pid 3837261, no wake flags), stopped by the user's request.
 - Nobara: its own old proxy on :8181 (pid 724883, started 10:16 by `strata-launch`; the masked
   `llmproxy-relaunch.service` does not stop that path) and the model server on :8080 (pid 737230, 15 GB VRAM).
 
@@ -50,7 +51,7 @@ cd ~/projects/LLMproxy && python3 -u llmproxy.py http://192.168.0.175:8080 8181 
 ```
 The upstream port must match `--port` in `SERVE_ARGS`. As a service: SERVICE.md.
 
-**Next, in order:** restart the MiniPC proxy with the flags; full-chain test with the model stopped (user's call, it
+**Next, in order:** full-chain test with the model stopped (user's call, it
 interrupts Nobara's :8080/:8181 users); set client retry policies; real power-off test; Nobara `~/SETUP` edits.
 
 The rest of this file is the dated log, newest items first within each topic.
