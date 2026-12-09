@@ -77,7 +77,9 @@ arrive during an attempt share it, so one outage sends one wake command. Progres
 - Never wakes the PC: `GET /health` through the proxy (a monitor sees the real state), `OPTIONS`, `HEAD`, and the
   `%tps` chat commands. Any other request does, including a client that polls `/v1/models`.
 - The wait is not counted in time-to-first-token or the prefill and decode stats.
-- **The model server must start by itself after the PC boots.** The proxy wakes the PC; it does not start the server.
+- **The model server must start by itself after the PC boots, or the wake command must start it.** The proxy wakes
+  the PC; it does not start the server. A wake command can do both, e.g. send the packet, wait for ssh, then run an
+  idempotent "serve the default model" command on the PC (see SERVICE.md). The command is held to the same timeout.
 - `--wake-cmd` is run by a shell, as written on your own command line. Nothing from a request ever reaches it.
 - Like the other parameters, the wake settings are cached for a start without arguments. A start *with* arguments
   replaces the cache: repeat the wake flags, or the wake is off (the startup line says which). Wake flags alone

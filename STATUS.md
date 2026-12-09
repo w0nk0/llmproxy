@@ -29,9 +29,20 @@ _Last updated 2026-12-08_
   a fake model that came up 8 s after the command: first request held 14 s then answered, second 3.6 ms.
 - **Not tested: a real power-off and Wake-on-LAN of Nobara.** Verified only that the wired NIC `enp11s0` has
   `Wake-on: g` and that its MAC matches the script. BIOS/UEFI WoL and the sleep state used are unverified.
-- **Blocker for real use: Nobara does not start the model server at boot** (hand-launched `serve/server.py`, no
-  systemd unit, no `@reboot`). After a wake, `/health` would never answer and every request would end in the 503.
-  Linger is on for `nico` there, so a user unit would start at boot; which launch config to use is the user's call.
+- **Starting the model after the wake (2026-12-09):** Nobara does not start a model server at boot, and a bare wake
+  would end every request in the 503. Nobara's `strata-launch run-default` serves the profile whose `model_id` is
+  `default` (now on PATH there; `~/Strata/launch/strata-launch`). It was changed to be safe to repeat: a server of that
+  model on any port is left alone (the profile said :8086 on loopback, the running one was on 0.0.0.0:8080, so it would
+  have started a second copy), one that is still loading is waited for, concurrent calls start one.
+  MiniPC `~/wake-nobara-and-serve.sh HOST` (not in this repo) does wake packet, wait for ssh, then
+  `ssh HOST ~/Strata/launch/strata-launch run-default --port 8080 --host 0.0.0.0 --no-ask`. Run for real against the
+  live server: 0.8 s, "already running", same pid and GPU memory before and after. The branch that really starts a model
+  is covered by tests with a fake only, not by a live start: Nobara's model was not stopped for it.
+- **Gap: the wake command only runs when the PC does not answer ping.** If Nobara is on (it is also the desktop)
+  and its model server is not, the proxy waits for `/health` and ends in the 503; nothing calls `run-default`.
+  Fix, if wanted: run the wake command whenever the model is down (it is repeatable now) and drop the ping gate.
+- Not running on Nobara: `llmproxy-relaunch.service` is masked, but `strata-launch` started its own proxy on
+  Nobara :8181 at 2026-12-09 10:16 (`~/projects/LLMproxy`, the old checkout). Left running.
 - `~/wake-nobara.sh` (and its copy in `~/.local/bin`) exits 127: `ether-wake` is not installed on the MiniPC. The
   packet is sent first, so it works, and the proxy ignores the exit code; the script should still be cleaned up.
 

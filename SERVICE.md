@@ -34,10 +34,13 @@ systemd-run --user --unit=llmproxy-relaunch \
   --property="StandardOutput=append:$HOME/projects/LLMproxy/llmproxy.out" \
   --property="StandardError=append:$HOME/projects/LLMproxy/llmproxy.out" \
   /usr/bin/python3 -u llmproxy.py http://192.168.0.175:8080 8181 \
-  --wake-host 192.168.0.175 --wake-cmd "bash $HOME/wake-nobara.sh"
+  --wake-host 192.168.0.175 --wake-cmd "bash $HOME/wake-nobara-and-serve.sh {host}"
 ```
 
-`llmproxy.out` then shows each attempt (`proxy: wake: ...`). Not started on any host yet.
+`~/wake-nobara-and-serve.sh` (MiniPC, not in this repo) sends the magic packet, waits for ssh, then runs
+`strata-launch run-default --port 8080 --host 0.0.0.0 --no-ask` on Nobara, which starts the default model unless it is
+already running. A plain `bash $HOME/wake-nobara.sh` only wakes the PC: Nobara does not start a model by itself.
+`llmproxy.out` shows each attempt (`proxy: wake: ...`). Not started on any host yet.
 
 Stop it with:
 
