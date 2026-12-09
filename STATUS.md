@@ -34,10 +34,16 @@ _Last updated 2026-12-08_
   `default` (now on PATH there; `~/Strata/launch/strata-launch`). It was changed to be safe to repeat: a server of that
   model on any port is left alone (the profile said :8086 on loopback, the running one was on 0.0.0.0:8080, so it would
   have started a second copy), one that is still loading is waited for, concurrent calls start one.
-  MiniPC `~/wake-nobara-and-serve.sh HOST` (not in this repo) does wake packet, wait for ssh, then
-  `ssh HOST ~/Strata/launch/strata-launch run-default --port 8080 --host 0.0.0.0 --no-ask`. Run for real against the
-  live server: 0.8 s, "already running", same pid and GPU memory before and after. The branch that really starts a model
-  is covered by tests with a fake only, not by a live start: Nobara's model was not stopped for it.
+  `wake-and-serve.sh CONFIG [HOST]` (this repo, config-driven since 2026-12-09, no machine-specific value in the
+  script; `test_wake_and_serve.sh`: 27 checks with fake ssh/wakeonlan, 11 mutations caught) does wake packet, wait for
+  ssh, then `ssh HOST <SERVE_CMD> <SERVE_ARGS>`, all from the config file (`wake.conf.example`; the real one is
+  `~/.config/llmproxy/nobara.conf` on the MiniPC, outside the repo). It replaces the hard-coded
+  `~/wake-nobara-and-serve.sh`. The first version of that script, run for real against the live server: 0.8 s,
+  "already running", same pid and GPU memory before and after. The branch that really starts a model is covered by
+  tests with a fake only, not by a live start: Nobara's model was not stopped for it.
+- **2026-12-09:** `--wake-timeout` default is now 60 s (was 300), by the user. Fixed a real race found by a flaky selftest
+  (1 in 4 runs): an attempt whose poll had not yet noticed the model coming up stayed open and blocked a restart when
+  the model went away again; a request that finds the model up now closes the attempt. 12 consecutive selftest runs ok.
 - **Changed 2026-12-09 (user spec): start on every outage, 503 while it loads.** The ping gate is removed (the
   command runs whenever `/health` does not answer, also with the PC on), and a request is never held: it gets a 503
   with `Retry-After: 15` at once while the command runs in the background. Selftest rewritten for it (3 consecutive

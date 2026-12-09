@@ -34,12 +34,16 @@ systemd-run --user --unit=llmproxy-relaunch \
   --property="StandardOutput=append:$HOME/projects/LLMproxy/llmproxy.out" \
   --property="StandardError=append:$HOME/projects/LLMproxy/llmproxy.out" \
   /usr/bin/python3 -u llmproxy.py http://192.168.0.175:8080 8181 \
-  --wake-host 192.168.0.175 --wake-cmd "bash $HOME/wake-nobara-and-serve.sh {host}"
+  --wake-host 192.168.0.175 \
+  --wake-cmd "bash $HOME/projects/LLMproxy/wake-and-serve.sh $HOME/.config/llmproxy/nobara.conf {host}"
 ```
 
-`~/wake-nobara-and-serve.sh` (MiniPC, not in this repo) sends the magic packet, waits for ssh, then runs
-`strata-launch run-default --port 8080 --host 0.0.0.0 --no-ask` on Nobara, which starts the default model unless it is
-already running. A plain `bash $HOME/wake-nobara.sh` only wakes the PC: Nobara does not start a model by itself.
+`wake-and-serve.sh` (in this repo) reads everything about the PC from the config file: which PC (`HOST`), its MAC for
+the magic packet, the ssh user, and what to run there and with which parameters (`SERVE_CMD`, `SERVE_ARGS`, e.g.
+`strata-launch run-default` and `--port 8080 --host 0.0.0.0 --no-ask`). Copy `wake.conf.example` to
+`~/.config/llmproxy/nobara.conf` (not into the repo: it holds your addresses) and edit it; the proxy's upstream URL
+must match the port and bind address in `SERVE_ARGS`. `bash wake-and-serve.sh --dry-run CONF` shows what it would do.
+A plain wake script only wakes the PC: Nobara does not start a model by itself.
 `llmproxy.out` shows each attempt (`proxy: wake: ...`). Not started on any host yet.
 
 Stop it with:

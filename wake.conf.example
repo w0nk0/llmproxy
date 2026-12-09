@@ -1,0 +1,24 @@
+# Config for wake-and-serve.sh (llmproxy --wake-cmd). Copy it, fill in your values, keep the copy OUT of the repo
+# (it holds your addresses): bash wake-and-serve.sh ~/.config/llmproxy/mypc.conf {host}
+# One KEY=VALUE per line; # starts a comment line (not a trailing comment); quotes around a value are optional.
+
+# The PC the model runs on: address to ssh to, and what llmproxy's --wake-host should be. llmproxy passes
+# {host} as the second argument, which overrides this.
+HOST=192.168.0.10
+
+# Its wired network card's MAC, for the Wake-on-LAN magic packet. Empty = send none (the PC is always on, only the
+# model server needs starting). BROADCAST is optional: the subnet broadcast address, if 255.255.255.255 does not get out.
+MAC=aa:bb:cc:dd:ee:ff
+#BROADCAST=192.168.0.255
+
+# ssh login on that PC (empty = the current user) and how long to wait for it to accept ssh after the packet.
+# llmproxy kills this script after its --wake-timeout (default 60 s), so a longer wait only matters when it is run by
+# hand; if the PC boots slower than that, the next request's attempt finds it up.
+SSH_USER=youruser
+SSH_WAIT=60
+
+# What to run on that PC to get the model served, and with which parameters: where it listens and how. It must
+# leave a model that is already running alone and wait for one that is still loading (strata-launch run-default does).
+# The port and bind address here must be the ones llmproxy's upstream URL points to.
+SERVE_CMD=strata-launch run-default
+SERVE_ARGS=--port 8080 --host 0.0.0.0 --no-ask

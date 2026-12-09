@@ -13,7 +13,7 @@ Wake on demand: --wake-host HOST --wake-cmd COMMAND [--wake-timeout SECONDS]   (
     answer (PC off, or PC on and no server), it starts COMMAND in the background (a shell command; {host} in it
     becomes HOST) and answers 503 + Retry-After at once; it never holds a request while the model starts. Requests
     that arrive meanwhile get the 503 too and share the one attempt (one command per outage, for up to SECONDS,
-    default 300; then the next request tries again). When /health answers again requests are forwarded as usual,
+    default 60; then the next request tries again). When /health answers again requests are forwarded as usual,
     so a model that is stopped later (by hand, by an idle timeout) is started again by the next request.
     GET /health itself and OPTIONS never start anything.
 
@@ -823,7 +823,7 @@ def completion(text, model, stream):
             + b"data: [DONE]\n\n")
 
 
-DEFAULT_WAKE_TIMEOUT = 300.0     # seconds: a PC boot plus loading the model
+DEFAULT_WAKE_TIMEOUT = 60.0      # seconds one start attempt lasts; then the next request may start a new one
 WAKER = None                     # a Waker once --wake-host and --wake-cmd are given
 
 
@@ -894,6 +894,11 @@ class Waker:
         """True when the model server answers. False when it does not: an attempt to start it is then running
         (started here if none was), and the caller answers 503. Never blocks on the attempt."""
         if self.status() == "up":
+            with self.lock:              # the model answers, so a running attempt has done its job, whether or not its own
+                a = self.attempt         # poll has noticed yet; left open it would block the restart if the model goes away
+                if a is not None and not a.done.is_set():   # again before the next poll
+                    a.ok = True
+                    a.done.set()
             return True
         with self.lock:
             if self.attempt is None or self.attempt.done.is_set():
@@ -903,13 +908,13 @@ class Waker:
 
     def _run(self, a):
         try:
-            a.ok = self._wake_and_wait()
+            a.ok = self._wake_and_wait(a) or a.ok
         except Exception as e:           # whatever happens, the next request must be able to start a new attempt
             say(f"attempt failed: {e!r}")
         finally:
             a.done.set()
 
-    def _wake_and_wait(self):
+    def _wake_and_wait(self, a):
         t0 = time.time()
         deadline = t0 + self.timeout
         state = self.status()
@@ -920,7 +925,7 @@ class Waker:
             # in its own thread: the command may run long (wait for ssh, load the model); /health says when it is done
             threading.Thread(target=lambda: self.send_wake(max(deadline - time.time(), 0.1)), daemon=True).start()
         last = state
-        while state != "up":
+        while state != "up" and not a.done.is_set():     # done: a request has seen the model answer
             if state != last:
                 say(f"model server {state} after {time.time() - t0:.0f} s")
                 last = state
@@ -1230,6 +1235,7 @@ def selftest_wake():
         assert w.ensure() and w.wakes == 0                   # healthy: no wake, no waiting
         stop_all()
         assert w.health_url == url and Waker("h", "c", 5, None).health_url.endswith("/health")
+        assert Waker("h", "c").timeout == 60.0 and DEFAULT_WAKE_TIMEOUT == 60.0         # one start attempt lasts 60 s unless told otherwise
 
         # the wake command: {host} is shell-quoted, the exit code is reported (not raised), a hung command is killed
         out = os.path.join(tmp, "woke.txt")
@@ -1279,6 +1285,15 @@ def selftest_wake():
         assert until(lambda: w.attempt.done.is_set())
         stop_all()
         assert not w.ensure() and until(lambda: w.ensure()) and w.wakes == 2, w.wakes
+        stop_all()
+        # a slow poll must not leave a stale attempt behind: a request that finds the model up closes the attempt, so when
+        # the model goes away again at once, the next request starts a new one (this was a flake before: attempt left open)
+        w = Test("127.0.0.1", "unused", 60, url, poll=30, on_wake=lambda: later(0.2, start))
+        assert not w.ensure() and until(lambda: w.ensure()) and w.wakes == 1
+        assert w.attempt.done.is_set() and w.attempt.ok
+        stop_all()
+        assert not w.ensure() and until(lambda: w.wakes == 2), w.wakes
+        assert until(lambda: w.ensure())
         stop_all()
         # a real command that keeps running (it waits for the model to load) must not delay noticing that /health answers
         w = Waker("127.0.0.1", "sleep 3", 10, url, poll=0.05)

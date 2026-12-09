@@ -53,14 +53,14 @@ the background and answers **503** at once, until the model is up. Clients retry
 
 ```bash
 python3 llmproxy.py http://192.168.0.175:8080 8181 \
-  --wake-host 192.168.0.175 --wake-cmd 'bash ~/wake-nobara.sh' --wake-timeout 300
+  --wake-host 192.168.0.175 --wake-cmd 'bash /path/to/wake-and-serve.sh /path/to/wake.conf {host}' --wake-timeout 60
 ```
 
 | Flag | Meaning |
 |------|---------|
 | `--wake-host HOST` | the PC the model runs on (IP or name); what `{host}` stands for. Required with `--wake-cmd`. |
 | `--wake-cmd COMMAND` | a shell command that gets the model served; `{host}` in it becomes `HOST` (shell-quoted). Required with `--wake-host`. **It must be safe to run when the PC is already on and when the model is already starting**: it runs whenever the model is not answering, not only when the PC is off. |
-| `--wake-timeout SECONDS` | how long one start attempt may last (default 300), counted from the first request that found the model down. Then the command is killed and the next request may start a new attempt. Optional. |
+| `--wake-timeout SECONDS` | how long one start attempt may last (default 60), counted from the first request that found the model down. Then the command is killed and the next request may start a new attempt (which runs the command again: it must be repeatable). A cold boot plus ssh plus a model load can take longer than 60 s; it then takes two or more attempts, and the 503 continues until `/health` answers. Optional. |
 
 Before it forwards a request, the proxy asks the upstream's `/health` route:
 
