@@ -397,7 +397,7 @@ border:1px solid var(--line);background:var(--panel);font-size:12px;color:var(--
 .dot{width:7px;height:7px;border-radius:50%;background:var(--faint)}
 .chip.gen .dot{background:var(--live);animation:p 1s infinite}.chip.pre .dot{background:var(--prefill);animation:p .7s infinite}
 .chip.err{border-color:var(--bad);color:var(--bad)}.chip.err .dot{background:var(--bad)}
-.chip.up .dot{background:var(--live)}#mtext{max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chip.up .dot{background:var(--live)}#served{cursor:pointer}#mtext{max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @keyframes p{50%{opacity:.25}}
 .spacer{flex:1}
 .seg{display:inline-flex;border:1px solid var(--line);border-radius:7px;overflow:hidden;background:var(--panel)}
@@ -702,9 +702,10 @@ function render(s){
   const sv=s.served||{},mc=$("served");mc.className="chip";
   const ids=(sv.models||[]).map(m=>m.id+(m.status&&m.status!=="loaded"?" ("+m.status+")":""));
   if(sv.state==="up"){mc.classList.add("up");$("mtext").textContent="serving "+ids[0]+(ids.length>1?" (+"+(ids.length-1)+")":"")}
-  else if(sv.state==="down"){mc.classList.add("err");$("mtext").textContent="upstream down, no model"}
+  else if(sv.state==="down"){mc.classList.add("err");$("mtext").textContent="upstream down"+(sv.last?", last served "+sv.last:", no model")}
   else $("mtext").textContent=sv.state==="none"?"upstream up, no model listed":"model: ?";
-  mc.title=sv.checked?"upstream /v1/models, checked "+hms(sv.checked):"not checked yet";
+  mc.title=(sv.checked?"upstream /v1/models, checked "+hms(sv.checked):"not checked yet")+(sv.last?". Click to copy the model id":"");
+  mc.dataset.id=(sv.models&&sv.models[0]&&sv.models[0].id)||sv.last||"";
   const big=$("big");
   if(live){big.textContent=fmt(lp!=null?lp:live.tok_s);big.className="big live";$("bigl").textContent="tok/s now (last "+s.window+"+ tokens)"}
   else{big.textContent=fmt(s.avg_tok_s);big.className="big";$("bigl").textContent="tok/s, average of last "+s.requests+" requests"}
@@ -719,6 +720,10 @@ function render(s){
   for(const e of s.last.slice(0,15))rows.push("<tr><td>"+esc(e.start?hms(e.start):"")+"</td><td class='m' title='"+esc(e.path)+"'>"+esc(e.model||e.path)+"</td><td>"+(e.prompt_tokens!=null?(e.prompt_est?"~":"")+fmt(e.prompt_tokens,0):"-")+"</td><td>"+(e.cached?fmt(e.cached,0):"-")+"</td><td>"+(e.prefill_tok_s!=null?fmt(e.prefill_tok_s,0):(e.prompt_tokens&&e.ttft_ms?"<span style='color:var(--dim)' title='fewer than 128 uncached tokens: the time to first token is overhead, not reading speed'>cache hit</span>":"-"))+(e.effective_tok_s?"<span class='sub2' title='all prompt tokens / time to first token'> \u00b7 "+fmt(e.effective_tok_s,0)+" eff.</span>":"")+"</td><td>"+(e.ttft_ms?fmt(e.ttft_ms,0)+" ms":"-")+"</td><td>"+fmt(e.tokens,0)+"</td><td>"+fmt(e.tok_s)+"</td></tr>");
   $("rows").innerHTML=rows.join("")||"<tr><td colspan='8' style='text-align:center;color:var(--dim)'>no requests yet</td></tr>";
 }
+$("served").onclick=()=>{const id=$("served").dataset.id;if(!id)return;
+  const done=()=>{$("mtext").textContent="copied: "+id};
+  if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(id).then(done,()=>prompt("model id",id));
+  else prompt("model id (copy it)",id)};
 let busy=false;
 function poll(){if(busy||document.hidden)return;busy=true;
   fetch("/stats?window="+win,{cache:"no-store"}).then(r=>r.json()).then(render).catch(()=>{
@@ -1133,7 +1138,7 @@ def upstream_url(path):
     return UPSTREAM + path
 
 
-SERVED = {"state": "unknown", "models": [], "checked": 0.0}   # what the upstream serves, filled by watch_served()
+SERVED = {"state": "unknown", "models": [], "checked": 0.0, "last": None}   # what the upstream serves, filled by watch_served()
 SERVED_EVERY = 15                                               # seconds between two looks
 
 
@@ -1154,6 +1159,9 @@ def check_served(timeout=3.0):
         with urllib.request.urlopen(upstream_url("/v1/models"), timeout=timeout) as r:
             models = served_models(json.loads(r.read() or b"{}"))
         SERVED.update(state="up" if models else "none", models=models, checked=time.time())
+        if models and models[0]["id"] != SERVED["last"]:
+            print(f"proxy: upstream serves model {models[0]['id']!r} (use this id in client configs)", flush=True)
+            SERVED["last"] = models[0]["id"]
     except Exception:
         SERVED.update(state="down", models=[], checked=time.time())
 
@@ -1509,7 +1517,9 @@ $("splitter").onpointermove({pointerId:1,clientX:252});
 if(Math.abs(split-60)>0.01)throw new Error("drag resize failed");
 const sample=DEMO;
 render(sample);if($("mtext").textContent!=="serving qwen-x")throw new Error("served model chip: "+$("mtext").textContent);
-render({...sample,served:{state:"down",models:[],checked:0}});if(!/down/.test($("mtext").textContent))throw new Error("down chip");
+if($("served").dataset.id!=="qwen-x")throw new Error("copy id");
+render({...sample,served:{state:"down",models:[],checked:0,last:"qwen-x"}});if($("mtext").textContent!=="upstream down, last served qwen-x")throw new Error("down chip: "+$("mtext").textContent);
+if($("served").dataset.id!=="qwen-x")throw new Error("copy id while down");
 render(sample);$("clear").onclick();
 let filtered=displayed(sample);
 if(filtered.decode.length||filtered.prefill.length||filtered.last!==sample.last||filtered.live!==sample.live||filtered.total_requests!==sample.total_requests)throw new Error("clear must only hide graphs");
@@ -1588,6 +1598,7 @@ if(/<br/.test(row))throw new Error("a request must be one row, not two: "+row);
     UPSTREAM = "http://127.0.0.1:9"                     # nothing listens on the discard port: down
     check_served(1.0)
     assert SERVED["state"] == "down" and SERVED["models"] == [] and snapshot()["served"]["state"] == "down"
+    assert SERVED["last"] is None                       # nothing seen yet; a later outage keeps the last id seen
     UPSTREAM = saved
     selftest_wake()
     print("selftest ok")
