@@ -246,7 +246,7 @@ def theme_css(name):
 theme_css.cache = {}
 
 LOG = collections.deque(maxlen=50)  # finished requests
-TOTAL = {"requests": 0, "tokens": 0, "secs": 0.0, "peak": 0.0, "since": time.time()}  # since start
+TOTAL = {"requests": 0, "tokens": 0, "dec_tokens": 0, "secs": 0.0, "peak": 0.0, "since": time.time()}  # since start
 LIVE = {}                           # in-flight requests that are streaming, keyed by counter
 PENDING = {}                        # requests sent upstream, no response yet (prefill phase)
 KEY = itertools.count()
@@ -260,8 +260,10 @@ def record(entry):
     LOG.append(entry)
     TOTAL["requests"] += 1
     TOTAL["tokens"] += entry["tokens"]
-    TOTAL["secs"] += entry["secs"]
-    TOTAL["peak"] = max(TOTAL["peak"], entry["tok_s"])
+    if entry["secs"] > 0:               # secs is decode time only; 0 = no decode timing (never prefill time)
+        TOTAL["dec_tokens"] += entry["tokens"]
+        TOTAL["secs"] += entry["secs"]
+    TOTAL["peak"] = max(TOTAL["peak"], entry["tok_s"] or 0.0)
     for old in list(LOG)[:-KEEP_EV]:    # only the newest few keep their timeline
         old.pop("ev", None)
         old.pop("text", None)
@@ -367,6 +369,20 @@ def prefill_stats(prompt, cached, ttft_ms):
     return new, pre, eff
 
 
+def split_timings(j, tok):
+    """Non-streaming response -> (decode seconds, decode tok/s or None, prefill ms).
+
+    Uses llama.cpp's `timings` {prompt_ms, predicted_ms, predicted_n}. Without them the decode rate is unknown:
+    (0.0, None, 0), so the entry stays out of the decode average and the peak."""
+    t = (j or {}).get("timings") if isinstance(j, dict) else None
+    if not isinstance(t, dict):
+        return 0.0, None, 0
+    pms, dms = t.get("prompt_ms") or 0, t.get("predicted_ms") or 0
+    n = t.get("predicted_n") or tok
+    secs = dms / 1000 if dms > 0 else 0.0
+    return secs, (round(n / secs, 1) if secs and n else None), round(pms) if pms > 0 else 0
+
+
 def curve(ev, scale=1.0, win=MIN_WINDOW, maxpts=200):
     """Decode speed along one request: [(output token index, tok/s over the last >= win tokens, moving average)].
 
@@ -409,7 +425,8 @@ def snapshot(window=MIN_WINDOW):
                 "elapsed_s": round(now - e["t0"], 1)}
                for e in list(PENDING.values()) + [e for e in list(LIVE.values()) if not e["first"]]]
     tok = sum(r["tokens"] for r in done)
-    sec = sum(r["secs"] for r in done)
+    sec = sum(r["secs"] for r in done if r["secs"] > 0)
+    dtok = sum(r["tokens"] for r in done if r["secs"] > 0)
     decode = []
     for e, is_live in [(r, False) for r in done[-KEEP_EV:]] + [(e, True) for e in live]:
         if e.get("ev"):
@@ -424,7 +441,7 @@ def snapshot(window=MIN_WINDOW):
     return {
         "requests": len(done),
         "tokens": tok,
-        "avg_tok_s": round(tok / sec, 1) if sec else 0.0,
+        "avg_tok_s": round(dtok / sec, 1) if sec else 0.0,   # decode only: tokens / decode seconds
         "window": window,
         "uptime_s": round(now - TOTAL["since"]),
         "served": SERVED,
@@ -585,7 +602,7 @@ footer a{color:var(--dim);text-decoration:underline}
  <div class="tw"><table><thead><tr><th>time</th><th>model</th><th>prompt</th><th>cached</th><th>prefill tok/s</th>
  <th>ttft</th><th>out tok</th><th>decode tok/s</th></tr></thead><tbody id="rows"></tbody></table></div>
 </section>
-<footer><span id="ver"></span><span>Token counts come from the server's usage when it sends it, speed is measured at the proxy. Non-streaming requests have no prefill/decode split.</span>
+<footer><span id="ver"></span><span>Token counts come from the server's usage when it sends it, speed is measured at the proxy (streaming) or taken from the server's timings (non-streaming); without timings a non-streaming request shows no decode speed.</span>
  <a href="/stats">/stats</a></footer>
 </main>
 <script>
@@ -884,10 +901,10 @@ def report_all():
         return f"llmproxy since start ({up / 60:.0f} min): no completions measured yet."
     return "\n".join([
         f"llmproxy tok/s since start ({time.strftime('%F %T', time.localtime(t['since']))}, up {up / 60:.0f} min)",
-        f"- generation speed: {t['tokens'] / t['secs']:.1f} tok/s average" if t["secs"] else
+        f"- generation speed: {t['dec_tokens'] / t['secs']:.1f} tok/s average (decode only)" if t["secs"] else
         "- generation speed: n/a",
         f"- peak request: {t['peak']} tok/s",
-        f"- {t['requests']} requests, {t['tokens']} tok in {t['secs']:.0f} s of generation",
+        f"- {t['requests']} requests, {t['tokens']} tok, {t['dec_tokens']} of them timed in {t['secs']:.0f} s of generation",
         f"- wall-clock throughput: {t['tokens'] / up:.2f} tok/s over the whole uptime (includes idle time)"])
 
 
@@ -899,7 +916,7 @@ def report():
     for e in s["live"]:
         lines.append(f"- live: {e['tok_s']} tok/s, {e['tokens']} tok so far, {e['ttft_ms']} ms ttft")
     for i, e in enumerate(s["last"][:5]):
-        lines.append(f"- {'last' if i == 0 else f'-{i}  '}: {e['tok_s']} tok/s, {e['tokens']} tok, "
+        lines.append(f"- {'last' if i == 0 else f'-{i}  '}: {e['tok_s'] if e['tok_s'] is not None else 'n/a'} tok/s, {e['tokens']} tok, "
                      f"{e['ttft_ms']} ms ttft, {e['model']}")
     lines.append(f"- average over the last {s['requests']} requests: {s['avg_tok_s']} tok/s ({s['tokens']} tok)")
     lines.append("(send %tps_all for totals since the proxy started)")
@@ -1169,7 +1186,7 @@ class H(BaseHTTPRequestHandler):
                     self.chunk(line)
                 self.wfile.write(b"0\r\n\r\n")
                 capture_snippet(e, e["last"] or time.time(), final=True)
-                e["secs"] = e["last"] - e["first"] if e["first"] else time.time() - t0
+                e["secs"] = e["last"] - e["first"] if e["first"] else 0.0     # decode time only
                 e["tok_s"] = round(rate(e), 1)
                 e["ttft_ms"] = round((e["first"] - t0) * 1000) if e["first"] else 0
                 e["scaled"] = bool(usage)             # the server's own count calibrates the per-event estimate
@@ -1193,7 +1210,7 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.write(data)
             finally:
                 PENDING.pop(key, None)
-            usage_j = None
+            usage_j = j = None
             try:
                 j = json.loads(data)
                 out = ""
@@ -1204,13 +1221,17 @@ class H(BaseHTTPRequestHandler):
                 tok = (usage_j or {}).get("completion_tokens") or est(out)
             except Exception:
                 out, tok = "", 0
-            secs = time.time() - t0
             if code == 200 and "/completion" in self.path:
                 _, prompt, cached = usage_numbers(usage_j)
+                # The proxy only sees the whole request here, prefill and decode together. Split them with the
+                # server's own timings (llama.cpp); without them there is no decode rate, never tokens / total time.
+                secs, tok_s, ttft_ms = split_timings(j, tok)
                 entry = {"id": key, "path": self.path, "model": model, "tokens": tok, "secs": secs, "start": t0,
-                         "tok_s": round(tok / secs, 1) if secs else 0.0, "ttft_ms": 0,
+                         "tok_s": tok_s, "ttft_ms": ttft_ms,
                          "prompt_tokens": prompt if prompt is not None else (p_est or None),
                          "cached": cached or 0, "prompt_est": prompt is None}
+                entry["new_tokens"], entry["prefill_tok_s"], entry["effective_tok_s"] = prefill_stats(
+                    entry["prompt_tokens"], entry["cached"], ttft_ms)
                 record(entry)
                 dump(body, entry, out)
 
@@ -1668,6 +1689,15 @@ def selftest():
     assert prefill_stats(16720, 4947, 18875) == (11773, 624, 886), prefill_stats(16720, 4947, 18875)
     assert prefill_stats(40, 0, 280) == (40, None, 143)                                         # tiny prompt: overhead only
     assert prefill_stats(None, None, 0) == (0, None, None)
+    # non-streaming: decode speed from the server's timings, never tokens / whole request time
+    assert split_timings({"timings": {"prompt_ms": 2000.4, "predicted_ms": 4000, "predicted_n": 200}}, 200) == (4.0, 50.0, 2000)
+    assert split_timings({"choices": []}, 200) == (0.0, None, 0)
+    assert split_timings(None, 0) == (0.0, None, 0)
+    saved = dict(TOTAL)
+    record({"path": "/completion", "model": "m", "tokens": 500, "secs": 0.0, "tok_s": None, "ttft_ms": 0})
+    assert TOTAL["secs"] == saved["secs"] and TOTAL["dec_tokens"] == saved["dec_tokens"], TOTAL   # untimed: not in the average
+    assert TOTAL["peak"] == saved["peak"]
+    LOG.pop(); TOTAL.update(saved)
     ev = ch = us = 0
     for line in (b'data: {"choices":[{"delta":{"content":"Hello"}}]}\n',
                  b'data: {"choices":[{"delta":{"reasoning_content":" think"}}]}\n',
