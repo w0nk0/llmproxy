@@ -445,6 +445,7 @@ def snapshot(window=MIN_WINDOW):
         "window": window,
         "uptime_s": round(now - TOTAL["since"]),
         "served": SERVED,
+        "ensure": {"wake": bool(WAKER), "host": WAKER.host if WAKER else None, "alias": ALIAS},   # wake mode + id rewrite state, for the dashboard
         "started_at": TOTAL["since"],
         "total_requests": TOTAL["requests"],
         "total_tokens": TOTAL["tokens"],
@@ -565,6 +566,7 @@ footer a{color:var(--dim);text-decoration:underline}
  <h1>llmproxy</h1><span class="route">:__PORT__ &rarr; <b>__UPSTREAM__</b></span>
  <span class="chip" id="status"><span class="dot"></span><span id="stext">connecting</span></span>
  <span class="chip" id="served" title="what the upstream's /v1/models lists, checked every 15 s"><span class="dot"></span><span id="mtext">model: ?</span></span>
+ <span class="chip" id="alias" style="display:none" title=""></span>
  <span class="spacer"></span>
  <span class="sub">decode window</span>
  <span class="seg" id="win"><button data-w="10">10 tok</button><button data-w="25">25 tok</button><button data-w="50">50 tok</button></span>
@@ -805,6 +807,13 @@ function render(s){
   else $("mtext").textContent=sv.state==="none"?"upstream up, no model listed":"model: ?";
   mc.title=(sv.checked?"upstream /v1/models, checked "+hms(sv.checked):"not checked yet")+(sv.last?". Click to copy the model id":"");
   mc.dataset.id=(sv.models&&sv.models[0]&&sv.models[0].id)||sv.last||"";
+  const en=s.ensure||{},ac=$("alias");
+  if(en.wake||en.alias){ac.style.display="";ac.className="chip"+(en.wake?" pre":"");
+    const real=(sv.models&&sv.models[0]&&sv.models[0].id)||"?";
+    ac.textContent=(en.wake?"wake ":"")+(en.alias?en.alias+" \u2192 "+real:"no rewrite");
+    ac.title=(en.wake?"wake on demand ("+(en.host||"?")+")":"wake off")+
+      (en.alias?"; requests for \""+en.alias+"\" are rewritten to the id the server serves":"; no model id rewrite");
+  }else ac.style.display="none";
   const big=$("big");
   if(live){big.textContent=fmt(lp!=null?lp:live.tok_s);big.className="big live";$("bigl").textContent="tok/s now (last "+s.window+"+ tokens)"}
   else{big.textContent=fmt(s.avg_tok_s);big.className="big";$("bigl").textContent="tok/s, average of last "+s.requests+" requests"}
@@ -1773,6 +1782,7 @@ const stubels={};globalThis.document={documentElement:{},getElementById:id=>stub
 """
         demo = {"requests": 2, "tokens": 300, "avg_tok_s": 30.0, "window": 10, "uptime_s": 100,
                 "served": {"state": "up", "checked": 1700000000, "models": [{"id": "qwen-x", "status": "loaded"}]},
+                "ensure": {"wake": True, "host": "1.2.3.4", "alias": "default"},
                 "total_requests": 2, "total_tokens": 300, "peak_request_tok_s": 40.0, "peak_rolling_tok_s": 600.0,
                 "pending": [], "live": [], "last": [],
                 "decode": [{"id": 1, "live": False, "start": 1700000000, "model": "m", "tokens": 20,
@@ -1793,6 +1803,9 @@ if(Math.abs(split-60)>0.01)throw new Error("drag resize failed");
 const sample=DEMO;
 render(sample);if($("mtext").textContent!=="serving qwen-x")throw new Error("served model chip: "+$("mtext").textContent);
 if($("served").dataset.id!=="qwen-x")throw new Error("copy id");
+render(DEMO);if($("alias").style.display==="none"||$("alias").textContent!=="wake default \u2192 qwen-x")throw new Error("alias chip: "+$("alias").textContent);
+render({...DEMO,ensure:{wake:false,alias:null}});if($("alias").style.display!=="none")throw new Error("alias chip must hide without wake/alias");
+render(DEMO);
 render({...sample,served:{state:"down",models:[],checked:0,last:"qwen-x"}});if($("mtext").textContent!=="upstream down, last served qwen-x")throw new Error("down chip: "+$("mtext").textContent);
 if($("served").dataset.id!=="qwen-x")throw new Error("copy id while down");
 render(sample);$("clear").onclick();
@@ -1873,6 +1886,7 @@ if(/<br/.test(row))throw new Error("a request must be one row, not two: "+row);
     UPSTREAM = "http://127.0.0.1:9"                     # nothing listens on the discard port: down
     check_served(1.0)
     assert SERVED["state"] == "down" and SERVED["models"] == [] and snapshot()["served"]["state"] == "down"
+    assert set(snapshot()["ensure"]) == {"wake", "host", "alias"}          # the dashboard reads wake/alias state from /stats
     assert SERVED["last"] is None                       # nothing seen yet; a later outage keeps the last id seen
     UPSTREAM = saved
     selftest_wake()
