@@ -1,8 +1,16 @@
 # Status
 
-_Last updated 2026-12-09 (end of the session that built wake-on-demand; dev work stopped there by the user)_
+_Last updated 2026-12-14 (decode-speed measurement fix + all-in tok/s stat; dev on Nobara, deploy via GitHub)_
 
 ## Where things stand (read this first)
+
+**2026-12-14: decode tok/s was inflated on tool-call requests — fixed; all-in tok/s added.** `sse()` ignored
+tool-call name/argument deltas, so `usage.completion_tokens` counted tokens the timeline never saw:
+`tok_s = tokens / (text-only span)` exploded (logged peaks 722 … 49,138 tok/s on a ~115 tok/s model) and the
+decode graph scaled its curve by tokens/seen ≈ 232×. Fix: tool-call deltas count as decode tokens, and when the
+engine sends `timings` (Strata/llama.cpp do) the decode rate comes from `predicted_n/predicted_ms` instead of
+the arrival span. New per-request `all_in_tok_s` = output tokens / total wall time (prefill included), shown as
+a table column and in `/stats`. `selftest_stats` pins both. Workflow: edit on Nobara → push → MiniPC pull + restart.
 
 **2026-12-09 14:01: MiniPC service restarted with `--serve-default`.** `~/.config/llmproxy/llmproxy.conf` created from
 the example; unit `llmproxy-relaunch` now runs `llmproxy.py http://192.168.0.175:8080 8181 --serve-default --config

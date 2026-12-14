@@ -291,20 +291,25 @@ def dump(prompt, entry, out):
 # shortcut: 1 SSE delta event = 1 token, with max(events, chars/4) as fallback
 # for servers that batch deltas. upgrade: trust usage.completion_tokens only.
 def sse(line):
-    """-> (delta_events, delta_text, usage dict or None) for one SSE line."""
+    """-> (delta_events, delta_text, usage dict or None, timings dict or None) for one SSE line."""
     if not line.startswith(b"data:"):
-        return 0, "", None
+        return 0, "", None, None
     try:
         d = json.loads(line[5:].strip())
     except ValueError:
-        return 0, "", None
+        return 0, "", None, None
+    tim = d.get("timings") if isinstance(d, dict) else None
     if isinstance(d, dict) and d.get("usage"):
-        return 0, "", d["usage"]
+        return 0, "", d["usage"], tim
     txt = ""
     for c in d.get("choices", []) if isinstance(d, dict) else []:
         delta = c.get("delta") or c
         txt += delta.get("content") or delta.get("reasoning_content") or delta.get("text") or ""
-    return (1 if txt else 0), txt, None
+        for tc in delta.get("tool_calls") or []:   # tool-call name/argument deltas are decode tokens too:
+            fn = tc.get("function") or {}          # without them usage counts tokens the timeline never sees,
+            txt += fn.get("name") or ""
+            txt += fn.get("arguments") or ""
+    return (1 if txt else 0), txt, None, tim
 
 
 def usage_numbers(u):
@@ -351,6 +356,16 @@ def capture_snippet(e, now, final=False):
 
 def rate(e):
     return e["tokens"] / (e["last"] - e["first"]) if e["first"] and e["last"] > e["first"] else 0.0
+
+
+def decode_stats(e, tim):
+    """-> (decode seconds, tok/s): the engine's own timings when it sends them, else the arrival span.
+    The arrival span alone lies when the server batches deltas or counts tokens the deltas never show."""
+    if tim and tim.get("predicted_ms"):
+        secs = tim["predicted_ms"] / 1000
+        return secs, round((tim.get("predicted_n") or e["tokens"]) / secs, 1) if secs > 0 else 0.0
+    secs = (e["last"] - e["first"]) if e["first"] and e["last"] > e["first"] else 0.0
+    return secs, round(e["tokens"] / secs, 1) if secs > 0 else 0.0
 
 
 MIN_PREFILL_NEW = 128   # below this many uncached tokens the time to first token is fixed overhead, not reading speed
@@ -602,9 +617,9 @@ footer a{color:var(--dim);text-decoration:underline}
 <section class="panel">
  <h2>Recent requests</h2>
  <div class="tw"><table><thead><tr><th>time</th><th>model</th><th>prompt</th><th>cached</th><th>prefill tok/s</th>
- <th>ttft</th><th>out tok</th><th>decode tok/s</th></tr></thead><tbody id="rows"></tbody></table></div>
+ <th>ttft</th><th>out tok</th><th>decode tok/s</th><th>all-in tok/s</th></tr></thead><tbody id="rows"></tbody></table></div>
 </section>
-<footer><span id="ver"></span><span>Token counts come from the server's usage when it sends it, speed is measured at the proxy (streaming) or taken from the server's timings (non-streaming); without timings a non-streaming request shows no decode speed.</span>
+<footer><span id="ver"></span><span>Token counts come from the server's usage when it sends it. Decode speed comes from the server's own timings when it sends them (streaming and non-streaming), otherwise from token arrivals at the proxy; without timings a non-streaming request shows no decode speed.</span>
  <a href="/stats">/stats</a></footer>
 </main>
 <script>
@@ -825,7 +840,7 @@ function render(s){
   $("dl").innerHTML="<span><i style='background:var(--accent)'></i>finished</span><span><i style='background:var(--live)'></i>live</span><span><i style='height:2px;background:var(--dim)'></i>"+MA+"-sample average</span><span><i style='height:1px;background:var(--dim);opacity:.5'></i>raw rate</span><span><i style='background:var(--prefill);height:8px;opacity:.55'></i>prefill (right scale)</span>";
   const rows=[];
   for(const e of s.live)rows.push("<tr class='l'><td>"+esc(hms(e.start))+"</td><td class='m'>"+esc(e.model)+"</td><td>"+fmt(e.prompt_tokens,0)+"</td><td>"+fmt(e.cached,0)+"</td><td>-</td><td>"+fmt(e.ttft_ms,0)+" ms</td><td>"+fmt(e.tokens,0)+"</td><td><span class=\"now\">"+(lp!=null?fmt(lp):fmt(e.tok_s))+" tok/s</span></td></tr>");
-  for(const e of s.last.slice(0,15))rows.push("<tr><td>"+esc(e.start?hms(e.start):"")+"</td><td class='m' title='"+esc(e.path)+"'>"+esc(e.model||e.path)+"</td><td>"+(e.prompt_tokens!=null?(e.prompt_est?"~":"")+fmt(e.prompt_tokens,0):"-")+"</td><td>"+(e.cached?fmt(e.cached,0):"-")+"</td><td>"+(e.prefill_tok_s!=null?fmt(e.prefill_tok_s,0):(e.prompt_tokens&&e.ttft_ms?"<span style='color:var(--dim)' title='fewer than 128 uncached tokens: the time to first token is overhead, not reading speed'>cache hit</span>":"-"))+(e.effective_tok_s?"<span class='sub2' title='all prompt tokens / time to first token'> \u00b7 "+fmt(e.effective_tok_s,0)+" eff.</span>":"")+"</td><td>"+(e.ttft_ms?fmt(e.ttft_ms,0)+" ms":"-")+"</td><td>"+fmt(e.tokens,0)+"</td><td>"+fmt(e.tok_s)+"</td></tr>");
+  for(const e of s.last.slice(0,15))rows.push("<tr><td>"+esc(e.start?hms(e.start):"")+"</td><td class='m' title='"+esc(e.path)+"'>"+esc(e.model||e.path)+"</td><td>"+(e.prompt_tokens!=null?(e.prompt_est?"~":"")+fmt(e.prompt_tokens,0):"-")+"</td><td>"+(e.cached?fmt(e.cached,0):"-")+"</td><td>"+(e.prefill_tok_s!=null?fmt(e.prefill_tok_s,0):(e.prompt_tokens&&e.ttft_ms?"<span style='color:var(--dim)' title='fewer than 128 uncached tokens: the time to first token is overhead, not reading speed'>cache hit</span>":"-"))+(e.effective_tok_s?"<span class='sub2' title='all prompt tokens / time to first token'> \u00b7 "+fmt(e.effective_tok_s,0)+" eff.</span>":"")+"</td><td>"+(e.ttft_ms?fmt(e.ttft_ms,0)+" ms":"-")+"</td><td>"+fmt(e.tokens,0)+"</td><td>"+fmt(e.tok_s)+"</td><td title='all-in: output tokens / total wall time of the request, prefill included'>"+(e.all_in_tok_s!=null?fmt(e.all_in_tok_s,1):"-")+"</td></tr>");
   $("rows").innerHTML=rows.join("")||"<tr><td colspan='8' style='text-align:center;color:var(--dim)'>no requests yet</td></tr>";
 }
 $("served").onclick=()=>{const id=$("served").dataset.id;if(!id)return;
@@ -1170,12 +1185,14 @@ class H(BaseHTTPRequestHandler):
                              "prompt_guess": p_est}
             PENDING.pop(key, None)          # from here on LIVE carries it (a pending row until its first token)
             events = chars = usage = cum = 0
+            tim = None
             try:
                 while True:
                     line = resp.readline()
                     if not line:
                         break
-                    n, txt, u = sse(line)
+                    n, txt, u, t = sse(line)
+                    tim = tim or t
                     comp, prompt, cached = usage_numbers(u)
                     events, chars = events + n, chars + len(txt)
                     usage = max(usage, comp)                # cumulative in llama.cpp
@@ -1195,9 +1212,9 @@ class H(BaseHTTPRequestHandler):
                     self.chunk(line)
                 self.wfile.write(b"0\r\n\r\n")
                 capture_snippet(e, e["last"] or time.time(), final=True)
-                e["secs"] = e["last"] - e["first"] if e["first"] else 0.0     # decode time only
-                e["tok_s"] = round(rate(e), 1)
+                e["secs"], e["tok_s"] = decode_stats(e, tim)
                 e["ttft_ms"] = round((e["first"] - t0) * 1000) if e["first"] else 0
+                e["all_in_tok_s"] = round(e["tokens"] / (time.time() - e["start"]), 1) if e["tokens"] else 0.0
                 e["scaled"] = bool(usage)             # the server's own count calibrates the per-event estimate
                 if "prompt_tokens" not in e and p_est:
                     e["prompt_tokens"], e["cached"], e["prompt_est"] = p_est, 0, True
@@ -1237,6 +1254,7 @@ class H(BaseHTTPRequestHandler):
                 secs, tok_s, ttft_ms = split_timings(j, tok)
                 entry = {"id": key, "path": self.path, "model": model, "tokens": tok, "secs": secs, "start": t0,
                          "tok_s": tok_s, "ttft_ms": ttft_ms,
+                         "all_in_tok_s": round(tok / (time.time() - t0), 1) if tok else 0.0,
                          "prompt_tokens": prompt if prompt is not None else (p_est or None),
                          "cached": cached or 0, "prompt_est": prompt is None}
                 entry["new_tokens"], entry["prefill_tok_s"], entry["effective_tok_s"] = prefill_stats(
@@ -1713,13 +1731,13 @@ def selftest():
                  b'data: [DONE]\n',
                  b'data: {"usage":{"completion_tokens":2}}\n',
                  b'data: {"usage":{"completion_tokens":1}}\n'):
-        n, txt, u = sse(line)
+        n, txt, u, _ = sse(line)
         ev, ch, us = ev + n, ch + len(txt), max(us, usage_numbers(u)[0])
     assert (ev, ch, us) == (2, 11, 2), (ev, ch, us)
-    n, txt, u = sse(b'data: {"choices":[{"delta":{"content":"Hello"}}]}\n')
+    n, txt, u, _ = sse(b'data: {"choices":[{"delta":{"content":"Hello"}}]}\n')
     assert (n, txt, u) == (1, "Hello", None)
     # usage on the final chunk, next to an empty delta (Strata, llama.cpp): prompt, completion and cached tokens
-    n, txt, u = sse(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":24,'
+    n, txt, u, _ = sse(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":24,'
                     b'"completion_tokens":38,"prompt_tokens_details":{"cached_tokens":10}}}\n')
     assert (n, txt, usage_numbers(u)) == (0, "", (38, 24, 10)), (n, txt, u)
     assert usage_numbers(None) == (0, None, None)
@@ -1891,7 +1909,19 @@ if(/<br/.test(row))throw new Error("a request must be one row, not two: "+row);
     UPSTREAM = saved
     selftest_wake()
     selftest_ensure()
+    selftest_stats()
     print("selftest ok")
+
+
+def selftest_stats():
+    """Decode speed: tool-call deltas count as decode tokens, and the engine's timings win over the arrival span."""
+    n, txt, u, tim = sse(b'data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"b","arguments":"hi"}}]}}]}')
+    assert n == 1 and txt == "bhi" and u is None and tim is None        # tool deltas are decode tokens
+    n, txt, u, tim = sse(b'data: {"usage":{"completion_tokens":5},"timings":{"predicted_n":5,"predicted_ms":40}}')
+    assert u == {"completion_tokens": 5} and tim == {"predicted_n": 5, "predicted_ms": 40}
+    e = {"tokens": 1855, "first": 1.0, "last": 1.0625}                 # text-only span, usage counted tool tokens
+    assert decode_stats(e, None) == (0.0625, 29680.0)                   # the old bug: absurd rates from text-only spans
+    assert decode_stats(e, {"predicted_n": 64, "predicted_ms": 500.0}) == (0.5, 128.0)   # ...fixed by timings
 
 
 if __name__ == "__main__":
