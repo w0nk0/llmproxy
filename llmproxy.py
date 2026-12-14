@@ -569,7 +569,7 @@ footer a{color:var(--dim);text-decoration:underline}
  <span class="chip" id="alias" style="display:none" title=""></span>
  <span class="spacer"></span>
  <span class="sub">decode window</span>
- <span class="seg" id="win"><button data-w="10">10 tok</button><button data-w="25">25 tok</button><button data-w="50">50 tok</button></span>
+ <span class="seg" id="win"><button data-w="25">25 tok</button><button data-w="100">100 tok</button><button data-w="250">250 tok</button></span>
  <span class="seg ghost"><button id="clear" title="Clear the graphs in this browser tab only">Clear charts</button></span>
  __THEME__
 </header>
@@ -583,7 +583,7 @@ footer a{color:var(--dim);text-decoration:underline}
  <div class="panel">
   <h2>Inference (decode) speed</h2>
   <details class="why"><summary>How to read this chart</summary>
-   <p class="hint" id="dhint">tok/s over a sliding window of at least 10 tokens, against the output token position. Newest request is brightest.</p></details>
+   <p class="hint" id="dhint">tok/s over a sliding window of at least 25 tokens, against the output token position. Newest request is brightest.</p></details>
   <div class="chartwrap"><canvas id="dc"></canvas><div class="empty" id="de">no request measured yet</div><div class="tip" id="dt"></div></div>
   <div class="legend" id="dl"></div>
   <div class="ticker" id="ticker" aria-label="Recent generated text"></div>
@@ -612,7 +612,7 @@ footer a{color:var(--dim);text-decoration:underline}
 const $=id=>document.getElementById(id);
 const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const MA=20;
-let win=10;try{win=Math.max(10,+localStorage.getItem("llmproxy.win")||10)}catch(e){}
+let win=25;try{const w=+localStorage.getItem("llmproxy.win");if([25,100,250].includes(w))win=w}catch(e){}
 let S=null,clearAt=null;
 try{clearAt=JSON.parse(sessionStorage.getItem("llmproxy.clear"))}catch(e){}
 $("clear").onclick=()=>{if(!S)return;
