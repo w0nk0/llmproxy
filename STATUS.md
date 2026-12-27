@@ -80,8 +80,9 @@ The rest of this file is the dated log, newest items first within each topic.
 - **Sibling dashboard (2026-12-27):** `--sibling URL` (+ optional `--sibling-ca FILE`) merges another proxy's
   `/stats` into this dashboard via a server-side 5 s poller — the browser never sees a second origin, so an
   https sibling works from an http dashboard. Tested locally with a live HTTP+HTTPS pair (unverified and
-  CA-verified fetch both ok); selftest + node harness pass. Not cached. On the MiniPC the :8181 service would
-  run `--sibling https://localhost:8443`; needs a restart onto current code (pending owner approval).
+  CA-verified fetch both ok); selftest + node harness pass. Not cached. On the MiniPC the :8181 service now runs
+  `--sibling https://localhost:8443 --sibling-ca .../ssl/cert.pem` (deployed 2026-12-27, owner-approved; both
+  services restarted onto current code, verified: sibling ok, pi's :8181 endpoint alive).
 
 - **HTTPS on the proxy (2026-12-27):** `--ssl-cert`/`--ssl-key` (both go together) wrap the listening socket
   in TLS via `ssl.SSLContext`; selftest ok, flags deliberately not cached. On the MiniPC a second **systemd
