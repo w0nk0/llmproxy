@@ -78,9 +78,10 @@ interrupts Nobara's :8080/:8181 users); set client retry policies; real power-of
 The rest of this file is the dated log, newest items first within each topic.
 
 - **HTTPS on the proxy (2026-12-27):** `--ssl-cert`/`--ssl-key` (both go together) wrap the listening socket
-  in TLS via `ssl.SSLContext`; selftest ok, flags deliberately not cached. On the MiniPC a **second instance
-  listens on :8443 (HTTPS)** next to the untouched HTTP :8181 user service; cert/key in
-  `~/.config/llmproxy/ssl/`. TLS clients use `https://minipc.local:8443/v1` and trust `cert.pem`.
+  in TLS via `ssl.SSLContext`; selftest ok, flags deliberately not cached. On the MiniPC a second **systemd
+  user service `llmproxy-tls.service` listens on :8443 (HTTPS), enabled**, next to the untouched HTTP :8181
+  `llmproxy.service`; self-signed cert/key (SANs: minipc.local, minipc, localhost, 127.0.0.1, valid to 2036)
+  in `~/.config/llmproxy/ssl/`. TLS clients use `https://minipc.local:8443/v1` and trust `cert.pem`.
 
 - `llmproxy.py`: a single-file logging proxy for an OpenAI-compatible LLM server, with token-speed
   stats (`/stats`), a live dashboard (`/`) and chat commands (`/tps`, `%tps_all`, ...).
