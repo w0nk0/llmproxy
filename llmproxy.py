@@ -39,6 +39,12 @@ HTTPS: --ssl-cert CERT.pem --ssl-key KEY.pem   (both go together; the proxy then
     Then point clients at https://host:PORT and make them trust cert.pem (or skip verification). The flags are
     not cached: every start that should speak TLS must repeat them.
 
+Sibling dashboard: --sibling URL   (plus --sibling-ca FILE to verify an https sibling's certificate)
+    Merge another proxy's /stats into this dashboard: a background thread pulls URL/stats every 5 s and the page
+    shows both instances (uptime, requests, tokens, tok/s, what it serves). The pull is server-side Python, so
+    the browser never sees a second origin — an https sibling works from an http dashboard, no mixed content.
+    Not cached, like the SSL flags.
+
 Speed command: send `%tps` (also `;tps`, `::tps`, `/tps`) as a chat message from any client. The proxy
 answers it itself with the current tok/s stats as an assistant reply; nothing reaches the LLM.
 
@@ -202,6 +208,12 @@ if len(SSL_FLAGS) == 1:
 for p in SSL_FLAGS.values():
     if not os.path.isfile(p):
         raise SystemExit(f"proxy: --ssl file not found: {p}")
+SIB_URL, ARGS = take_opt(ARGS, "--sibling")      # --sibling URL: merge that proxy's /stats into this dashboard
+SIB_CA, ARGS = take_opt(ARGS, "--sibling-ca")    # --sibling-ca FILE: verify the sibling's certificate (https siblings)
+if SIB_CA and not SIB_URL:
+    raise SystemExit("proxy: --sibling-ca goes with --sibling")
+if SIB_CA and not os.path.isfile(SIB_CA):
+    raise SystemExit(f"proxy: --sibling-ca file not found: {SIB_CA}")
 ENSURE, ARGS = take_flag(ARGS, "--serve-default")   # model PC, wake command and model alias: from the config file
 CONF_PATH, ARGS = take_opt(ARGS, "--config")
 FROM_CACHE = not ARGS and load_cached()      # started without parameters: reuse the last ones
@@ -476,7 +488,7 @@ def snapshot(window=MIN_WINDOW):
                            "snippets": e.get("snippets", []),
                            "points": curve(e["ev"], scale, window)})
     roll = [p[1] for d in decode for p in d["points"]]
-    return {
+    out = {
         "requests": len(done),
         "tokens": tok,
         "avg_tok_s": round(dtok / sec, 1) if sec else 0.0,   # decode only: tokens / decode seconds
@@ -498,6 +510,12 @@ def snapshot(window=MIN_WINDOW):
                                            "prefill_tok_s", "effective_tok_s", "prompt_est", "model")}
                     for r in done if r.get("prefill_tok_s") is not None],
     }
+    if SIB_URL:                                   # the sibling's stats, merged into this dashboard
+        sib = SIB["stats"] or {}
+        out["sibling"] = {"url": SIB_URL, "ok": SIB["ok"], "stale": SIB["stale"], "checked": SIB["checked"],
+                          **{k: sib.get(k) for k in ("uptime_s", "total_requests", "total_tokens", "avg_tok_s",
+                                                     "peak_rolling_tok_s", "requests", "tokens", "served")}}
+    return out
 
 
 PAGE = r"""<!doctype html>
@@ -615,6 +633,10 @@ footer a{color:var(--dim);text-decoration:underline}
 <section class="hero">
  <div class="panel"><div class="big" id="big">-</div><div class="bigl" id="bigl">tok/s</div></div>
  <div class="panel"><div class="cards" id="cards"></div></div>
+</section>
+
+<section id="sibsec" style="display:none">
+ <div class="panel"><h2 id="sibhead">sibling instance</h2><div class="cards" id="sibcards"></div></div>
 </section>
 
 <section class="grid2" id="charts">
@@ -859,6 +881,14 @@ function render(s){
   $("cards").innerHTML=card("peak, rolling "+s.window+" tok",fmt(s.peak_rolling_tok_s),css("--accent"))+
     card("last prefill tok/s",fmt(pf,0),css("--prefill"))+card("median time to first token",ttft==null?"-":fmt(ttft,0)+" ms")+
     card("requests since start",fmt(s.total_requests,0))+card("tokens since start",fmt(s.total_tokens,0))+card("uptime",dur(s.uptime_s));
+  const sibsec=$("sibsec");
+  if(s.sibling){const b=s.sibling;sibsec.style.display="";
+    $("sibhead").textContent="sibling instance: "+s.sibling.url+(b.ok?"":(b.stats?" (unreachable - showing its last stats)":" (unreachable yet)"));
+    const bs=b.served||{},bm=(bs.models&&bs.models[0]&&bs.models[0].id)||"-";
+    $("sibcards").innerHTML=card("uptime",b.uptime_s!=null?dur(b.uptime_s):"-")+card("requests",fmt(b.total_requests,0))+
+      card("tokens",fmt(b.total_tokens,0))+card("avg tok/s",fmt(b.avg_tok_s||0,1))+
+      card("serving",bs.state==="up"?bm:(bs.state==="down"?"down":"unknown"));}
+  else sibsec.style.display="none";
   const graphs=displayed(s);dchart.draw(decodeModel(graphs),null);pchart.draw(prefillModel(graphs),null);
   $("dl").innerHTML="<span><i style='background:var(--accent)'></i>finished</span><span><i style='background:var(--live)'></i>live</span><span><i style='height:2px;background:var(--dim)'></i>"+MA+"-sample average</span><span><i style='height:1px;background:var(--dim);opacity:.5'></i>raw rate</span><span><i style='background:var(--prefill);height:8px;opacity:.55'></i>prefill (right scale)</span>";
   const rows=[];
@@ -985,6 +1015,27 @@ def completion(text, model, stream):
 
 DEFAULT_WAKE_TIMEOUT = 60.0      # seconds one start attempt lasts; then the next request may start a new one
 WAKER = None                     # a Waker once --wake-host and --wake-cmd are given
+SIB = {"stats": None, "ok": False, "stale": False, "checked": 0.0}   # the sibling proxy's stats, pulled in the background
+
+
+def sibling_poll():
+    """Pull the sibling proxy's /stats every 5 s so this dashboard can show both instances. Server-side only:
+    the browser never sees a second origin, so an https sibling works from an http dashboard."""
+    while True:
+        try:
+            ctx = None
+            if SIB_URL.startswith("https"):
+                ctx = ssl.create_default_context(cafile=SIB_CA) if SIB_CA else ssl.create_default_context()
+                if not SIB_CA:                      # no CA given: trust nothing, verify nothing (loopback/LAN stats only)
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
+            with urllib.request.urlopen(urllib.request.Request(SIB_URL.rstrip("/") + "/stats"), timeout=3,
+                                        context=ctx) as r:
+                SIB["stats"], SIB["ok"], SIB["stale"] = json.loads(r.read()), True, False
+                SIB["checked"] = time.time()
+        except Exception:
+            SIB["stale"] = True                     # keep the last good snapshot, marked stale
+        time.sleep(5)
 
 
 def say(msg):
@@ -1805,6 +1856,14 @@ def selftest():
     LIVE.pop(99), PENDING.pop(98)
     assert snapshot()["decode"][-1]["text"] == "secret" and "text" not in snapshot()["last"][0]
     LOG.clear(); TOTAL.update(totals_before)
+    saved_sib = globals().get("SIB_URL")
+    globals()["SIB_URL"] = "http://127.0.0.1:9"
+    SIB["stats"] = {"uptime_s": 5, "total_requests": 1, "total_tokens": 10, "avg_tok_s": 20.0,
+                    "served": {"state": "up", "models": [{"id": "q"}]}}
+    snap_sib = snapshot()
+    assert snap_sib["sibling"]["url"] == "http://127.0.0.1:9" and snap_sib["sibling"]["uptime_s"] == 5
+    globals()["SIB_URL"] = saved_sib
+    assert "sibling" not in snapshot()
     assert "<canvas" in page() and "/stats?window=" in page()
     import re, shutil, subprocess, tempfile            # the dashboard script must parse and run (checked when node is installed)
     node = shutil.which("node")
@@ -1846,6 +1905,9 @@ render(sample);if($("mtext").textContent!=="serving qwen-x")throw new Error("ser
 if($("served").dataset.id!=="qwen-x")throw new Error("copy id");
 render(DEMO);if($("alias").style.display==="none"||$("alias").textContent!=="wake default \u2192 qwen-x")throw new Error("alias chip: "+$("alias").textContent);
 render({...DEMO,ensure:{wake:false,alias:null}});if($("alias").style.display!=="none")throw new Error("alias chip must hide without wake/alias");
+render({...DEMO,sibling:{url:"https://x:8443",ok:true,uptime_s:50,total_requests:1,total_tokens:10,avg_tok_s:20,served:{state:"up",models:[{id:"q",status:"loaded"}]}}});
+if(!/sibling instance/.test($("sibhead").textContent))throw new Error("sibling panel head");
+render(DEMO);if($("sibsec").style.display!=="none")throw new Error("sibling panel must hide without a sibling");
 render(DEMO);
 render({...sample,served:{state:"down",models:[],checked:0,last:"qwen-x"}});if($("mtext").textContent!=="upstream down, last served qwen-x")throw new Error("down chip: "+$("mtext").textContent);
 if($("served").dataset.id!=="qwen-x")throw new Error("copy id while down");
@@ -1968,6 +2030,10 @@ if __name__ == "__main__":
     print(f"proxy on :{PORT} -> {UPSTREAM}, dashboard {'https' if SSL_FLAGS else 'http'}://localhost:{PORT}/, "
           f"log {LOGFILE}")
     threading.Thread(target=watch_served, daemon=True).start()
+    if SIB_URL:
+        threading.Thread(target=sibling_poll, daemon=True).start()
+        print(f"proxy: sibling {SIB_URL}: pulling its /stats every 5 s into this dashboard"
+              + (" (unverified TLS; --sibling-ca FILE to verify)" if SIB_URL.startswith("https") and not SIB_CA else ""))
     try:
         srv = DualStackServer(("::", PORT), H)
     except OSError:                       # no IPv6 on this host: plain IPv4 on all interfaces

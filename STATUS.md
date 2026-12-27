@@ -77,6 +77,12 @@ interrupts Nobara's :8080/:8181 users); set client retry policies; real power-of
 
 The rest of this file is the dated log, newest items first within each topic.
 
+- **Sibling dashboard (2026-12-27):** `--sibling URL` (+ optional `--sibling-ca FILE`) merges another proxy's
+  `/stats` into this dashboard via a server-side 5 s poller — the browser never sees a second origin, so an
+  https sibling works from an http dashboard. Tested locally with a live HTTP+HTTPS pair (unverified and
+  CA-verified fetch both ok); selftest + node harness pass. Not cached. On the MiniPC the :8181 service would
+  run `--sibling https://localhost:8443`; needs a restart onto current code (pending owner approval).
+
 - **HTTPS on the proxy (2026-12-27):** `--ssl-cert`/`--ssl-key` (both go together) wrap the listening socket
   in TLS via `ssl.SSLContext`; selftest ok, flags deliberately not cached. On the MiniPC a second **systemd
   user service `llmproxy-tls.service` listens on :8443 (HTTPS), enabled**, next to the untouched HTTP :8181

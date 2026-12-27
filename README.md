@@ -63,6 +63,15 @@ Point clients at `https://host:<port>/v1` and make them trust `cert.pem` (curl: 
 parameterless restart comes back up as plain HTTP, so repeat them. A second instance on another port can run
 TLS next to an existing HTTP one; both forward to the same upstream independently.
 
+## Sibling dashboard
+
+`--sibling URL` merges another proxy's `/stats` into this dashboard: a background thread pulls `URL/stats`
+every 5 s (server-side Python, so the browser never sees a second origin — an https sibling works from an
+http dashboard, no mixed content) and the page shows both instances: uptime, requests, tokens, avg tok/s,
+what it serves. Add `--sibling-ca FILE` to verify an https sibling's certificate; without it the fetch is
+unverified (fine for read-only stats on loopback/LAN). Like the SSL flags, **not cached**. Example: the HTTP
+instance on :8181 with `--sibling https://localhost:8443` shows the TLS instance in its dashboard.
+
 ## Ensure the model is served (`--serve-default`)
 
 One flag; everything about the model's PC is in a config file (`llmproxy.conf.example`, default
