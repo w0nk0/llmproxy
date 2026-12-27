@@ -32,13 +32,20 @@ Wake on demand (what --serve-default does with WAKE_HOST/WAKE_CMD/WAKE_TIMEOUT):
     so a model that is stopped later (by hand, by an idle timeout) is started again by the next request.
     GET /health itself and OPTIONS never start anything.
 
+HTTPS: --ssl-cert CERT.pem --ssl-key KEY.pem   (both go together; the proxy then speaks TLS on its port)
+    Make your own pair once, with the host names clients will use in the certificate:
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout key.pem -out cert.pem -subj "/CN=minipc" \
+      -addext "subjectAltName=DNS:minipc,DNS:minipc.local,DNS:localhost,IP:127.0.0.1"
+    Then point clients at https://host:PORT and make them trust cert.pem (or skip verification). The flags are
+    not cached: every start that should speak TLS must repeat them.
+
 Speed command: send `%tps` (also `;tps`, `::tps`, `/tps`) as a chat message from any client. The proxy
 answers it itself with the current tok/s stats as an assistant reply; nothing reaches the LLM.
 
 Each completion is appended to logdir/llmproxy-<start time>-<llm port>.jsonl (default: current dir) as
 one JSON line: prompt in, response out, token stats.
 """
-import os, sys, json, re, html, time, socket, urllib.request, urllib.error, urllib.parse, itertools, collections
+import os, sys, json, re, html, time, socket, ssl, urllib.request, urllib.error, urllib.parse, itertools, collections
 import threading, subprocess, shlex, signal, tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -160,6 +167,16 @@ def take_wake(args):
     return found, args
 
 
+def take_ssl(args):
+    """--ssl-cert, --ssl-key: returns ({the ones given}, the rest)."""
+    found = {}
+    for key in ("cert", "key"):
+        value, args = take_opt(args, "--ssl-" + key)
+        if value is not None:
+            found[key] = value
+    return found, args
+
+
 def wake_settings(flags, cached):
     """The wake settings of this run: the cached ones with the flags on top. Host and command go together."""
     w = {**cached, **flags}
@@ -179,6 +196,12 @@ ARGS = sys.argv[1:]
 SELFTEST = ARGS[:1] == ["--selftest"]
 CSS, ARGS = take_css(ARGS)                   # --css dashboard-dark: a css file the dashboard also loads
 WAKE_FLAGS, ARGS = take_wake(ARGS)           # --wake-host/--wake-cmd/--wake-timeout: wake the model's PC on demand
+SSL_FLAGS, ARGS = take_ssl(ARGS)             # --ssl-cert/--ssl-key: serve HTTPS on the proxy's port
+if len(SSL_FLAGS) == 1:
+    raise SystemExit("proxy: --ssl-cert and --ssl-key must be given together")
+for p in SSL_FLAGS.values():
+    if not os.path.isfile(p):
+        raise SystemExit(f"proxy: --ssl file not found: {p}")
 ENSURE, ARGS = take_flag(ARGS, "--serve-default")   # model PC, wake command and model alias: from the config file
 CONF_PATH, ARGS = take_opt(ARGS, "--config")
 FROM_CACHE = not ARGS and load_cached()      # started without parameters: reuse the last ones
@@ -1907,6 +1930,9 @@ if(/<br/.test(row))throw new Error("a request must be one row, not two: "+row);
     assert set(snapshot()["ensure"]) == {"wake", "host", "alias"}          # the dashboard reads wake/alias state from /stats
     assert SERVED["last"] is None                       # nothing seen yet; a later outage keeps the last id seen
     UPSTREAM = saved
+    assert take_ssl(["u", "--ssl-cert=c.pem", "--ssl-key", "k.pem", "8181"]) == (
+        {"cert": "c.pem", "key": "k.pem"}, ["u", "8181"])
+    assert take_ssl(["u", "8181"]) == ({}, ["u", "8181"])
     selftest_wake()
     selftest_ensure()
     selftest_stats()
@@ -1939,11 +1965,16 @@ if __name__ == "__main__":
     if ALIAS:
         print(f"proxy: model alias: requests for model {ALIAS!r} go to the id the upstream serves; "
               f"{ALIAS!r} is listed in /v1/models")
-    print(f"proxy on :{PORT} -> {UPSTREAM}, dashboard http://localhost:{PORT}/, "
+    print(f"proxy on :{PORT} -> {UPSTREAM}, dashboard {'https' if SSL_FLAGS else 'http'}://localhost:{PORT}/, "
           f"log {LOGFILE}")
     threading.Thread(target=watch_served, daemon=True).start()
     try:
         srv = DualStackServer(("::", PORT), H)
     except OSError:                       # no IPv6 on this host: plain IPv4 on all interfaces
         srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
+    if SSL_FLAGS:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(SSL_FLAGS["cert"], SSL_FLAGS["key"])
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+        print(f"proxy: HTTPS with {SSL_FLAGS['cert']} (clients need to trust it)")
     srv.serve_forever()

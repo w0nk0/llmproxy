@@ -44,6 +44,25 @@ cached as an absolute path.
 
 Then point the client at `http://localhost:<port>` (e.g. `base_url="http://localhost:8787/v1"`).
 
+## HTTPS
+
+`--ssl-cert CERT.pem --ssl-key KEY.pem` (both go together) makes the proxy serve TLS on its port. Make the pair
+once, with every host name clients will use:
+
+```bash
+mkdir -p ~/.config/llmproxy/ssl
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+  -keyout ~/.config/llmproxy/ssl/key.pem -out ~/.config/llmproxy/ssl/cert.pem \
+  -subj "/CN=minipc" \
+  -addext "subjectAltName=DNS:minipc,DNS:minipc.local,DNS:localhost,IP:127.0.0.1"
+chmod 600 ~/.config/llmproxy/ssl/key.pem
+```
+
+Point clients at `https://host:<port>/v1` and make them trust `cert.pem` (curl: `--cacert cert.pem`, Node:
+`NODE_EXTRA_CA_CERTS=cert.pem`, Python `ssl`/`httpx`: `cafile=cert.pem`). The flags are **not cached**: a
+parameterless restart comes back up as plain HTTP, so repeat them. A second instance on another port can run
+TLS next to an existing HTTP one; both forward to the same upstream independently.
+
 ## Ensure the model is served (`--serve-default`)
 
 One flag; everything about the model's PC is in a config file (`llmproxy.conf.example`, default
